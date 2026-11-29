@@ -153,6 +153,32 @@ export class CustodialIdentityShim implements IdentityShim {
   }
 
   /**
+   * Restores an already-unlocked custodial session from local browser storage on page reload.
+   */
+  public async restoreSession(options: {
+    mnemonic: string;
+    token: string;
+  }): Promise<UnlockedIdentity> {
+    if (!isValidRootMnemonic(options.mnemonic)) {
+      throw new Error('Stored custodial mnemonic is invalid.');
+    }
+    const rootSeed = await mnemonicToRootSeed(options.mnemonic);
+    const signingKey = await deriveRootManifestSigningKey(rootSeed);
+
+    this.mnemonic = options.mnemonic;
+    this.rootSeed = rootSeed;
+    this.signingKey = signingKey;
+    this.sessionToken = options.token;
+    this.httpClient.setToken(options.token);
+
+    return {
+      deviceDid: signingKey.did,
+      sign: async (payload: Uint8Array) => ed25519.sign(payload, signingKey.privateKey),
+      getRootManifestKey: () => deriveRootManifestEncryptionKey(rootSeed),
+    };
+  }
+
+  /**
    * Upgrades the recovery vault to client-side PIN/passphrase wrapping so the server
    * can no longer read the raw mnemonic even with the server KEK.
    */
