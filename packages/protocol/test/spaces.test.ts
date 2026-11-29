@@ -1,0 +1,240 @@
+import { describe, expect, it } from 'vitest';
+
+import { generateEd25519KeyPair, generateX25519KeyPair } from '../src/identity/derivation.js';
+import {
+  issueCapabilityToken,
+  roleToCapabilities,
+  verifyCapabilityChain,
+} from '../src/spaces/capabilities.js';
+import {
+  hashControlEvent,
+  replayControlLog,
+  signControlEvent,
+} from '../src/spaces/control-log.js';
+import {
+  decryptAppRecord,
+  encryptAppRecord,
+  generateEpochKey,
+  unwrapEpochKey,
+  wrapEpochKeyForRecipient,
+} from '../src/spaces/epoch-crypto.js';
+import { toBase64Url, utf8ToBytes } from '../src/utils/bytes.js';
+
+describe('Spec 02 — Spaces, Roles & Capabilities', () => {
+  it('verifies attenuated UCAN delegation chains and rejects escalation or expiration', () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const receptionist = generateEd25519KeyPair();
+    const now = Date.now();
+
+    const stewardToken = issueCapabilityToken({
+      issuer: spaceKey,
+      audienceDid: steward.did,
+      spaceDid: spaceKey.did,
+      caps: roleToCapabilities('steward'),
+      exp: now + 60_000,
+    });
+
+    // Steward delegates narrower appointments read/write to receptionist
+    const receptionistToken = issueCapabilityToken({
+      issuer: steward,
+      audienceDid: receptionist.did,
+      spaceDid: spaceKey.did,
+      caps: roleToCapabilities('member', { appIds: ['appointments'] }),
+      exp: now + 30_000,
+      prf: [stewardToken],
+    });
+
+    expect(
+      verifyCapabilityChain(receptionistToken, {
+        expectedSpaceDid: spaceKey.did,
+        nowMs: now + 1_000,
+      }),
+    ).toEqual({ valid: true });
+
+    // Expired token must fail immediately
+    expect(
+      verifyCapabilityChain(receptionistToken, {
+        expectedSpaceDid: spaceKey.did,
+        nowMs: now + 31_000,
+      }).valid,
+    ).toBe(false);
+
+    // Revoked steward invalidates delegated child token
+    expect(
+      verifyCapabilityChain(receptionistToken, {
+        expectedSpaceDid: spaceKey.did,
+        revokedDids: new Set([steward.did]),
+        nowMs: now + 1_000,
+      }).valid,
+    ).toBe(false);
+
+    // Escalation attempt by receptionist (granting space/govern) must fail
+    const rogue = generateEd25519KeyPair();
+    const escalated = issueCapabilityToken({
+      issuer: receptionist,
+      audienceDid: rogue.did,
+      spaceDid: spaceKey.did,
+      caps: [{ with: 'space', can: 'space/govern' }],
+      exp: now + 10_000,
+      prf: [receptionistToken],
+    });
+
+    expect(
+      verifyCapabilityChain(escalated, {
+        expectedSpaceDid: spaceKey.did,
+        nowMs: now + 1_000,
+      }).valid,
+    ).toBe(false);
+  });
+
+  it('replays a Space Control Log across custodial revocation and 2-of-2 quorum governance', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const owner = generateEd25519KeyPair();
+    const coSteward = generateEd25519KeyPair();
+    const custodial = generateEd25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const ev0 = signControlEvent(
+      {
+        type: 'molecular/control/space.genesis/v1',
+        spaceDid: spaceKey.did,
+        seq: 0,
+        prev: [],
+        timestamp: '2026-11-28T19:00:00.000Z',
+        payload: {
+          stewards: [owner.did],
+          dropboxPubKey: toBase64Url(dropboxKey.publicKey),
+          quorumThreshold: 1,
+        },
+      },
+      [spaceKey],
+    );
+
+    const ev1 = signControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        spaceDid: spaceKey.did,
+        seq: 1,
+        prev: [await hashControlEvent(ev0)],
+        timestamp: '2026-11-28T19:01:00.000Z',
+        payload: {
+          targetDid: custodial.did,
+          role: 'member',
+          kind: 'custodial',
+          allowedApps: ['storefront', 'appointments'],
+        },
+      },
+      [owner],
+    );
+
+    // Progressive self-custody: revoke custodial shim and rotate epoch key
+    const ev2 = signControlEvent(
+      {
+        type: 'molecular/control/member.revoke/v1',
+        spaceDid: spaceKey.did,
+        seq: 2,
+        prev: [await hashControlEvent(ev1)],
+        timestamp: '2026-11-28T19:02:00.000Z',
+        payload: {
+          targetDid: custodial.did,
+          reason: 'self-custody-upgrade',
+        },
+      },
+      [owner],
+    );
+
+    const ev3 = signControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        spaceDid: spaceKey.did,
+        seq: 3,
+        prev: [await hashControlEvent(ev2)],
+        timestamp: '2026-11-28T19:03:00.000Z',
+        payload: {
+          targetDid: coSteward.did,
+          role: 'steward',
+          kind: 'persona',
+        },
+      },
+      [owner],
+    );
+
+    // Upgrade quorum to 2-of-2 stewards
+    const ev4 = signControlEvent(
+      {
+        type: 'molecular/control/policy.update/v1',
+        spaceDid: spaceKey.did,
+        seq: 4,
+        prev: [await hashControlEvent(ev3)],
+        timestamp: '2026-11-28T19:04:00.000Z',
+        payload: { quorumThreshold: 2 },
+      },
+      [owner],
+    );
+
+    const ev4Hash = await hashControlEvent(ev4);
+
+    // Single-steward app install must now fail under 2-of-2 quorum
+    const ev5SingleSig = signControlEvent(
+      {
+        type: 'molecular/control/app.install/v1',
+        spaceDid: spaceKey.did,
+        seq: 5,
+        prev: [ev4Hash],
+        timestamp: '2026-11-28T19:05:00.000Z',
+        payload: {
+          appId: 'appointments',
+          schemaUri: 'https://molecular.spec/apps/appointments/v1',
+          visibility: ['private', 'public-dropbox'],
+          allowedRoles: ['steward', 'member'],
+        },
+      },
+      [owner],
+    );
+
+    await expect(replayControlLog([ev0, ev1, ev2, ev3, ev4, ev5SingleSig])).rejects.toThrow(
+      /Insufficient valid steward signatures/,
+    );
+
+    // Co-signed by both stewards succeeds
+    const ev5Quorum = signControlEvent(
+      {
+        type: 'molecular/control/app.install/v1',
+        spaceDid: spaceKey.did,
+        seq: 5,
+        prev: [ev4Hash],
+        timestamp: '2026-11-28T19:05:00.000Z',
+        payload: {
+          appId: 'appointments',
+          schemaUri: 'https://molecular.spec/apps/appointments/v1',
+          visibility: ['private', 'public-dropbox'],
+          allowedRoles: ['steward', 'member'],
+        },
+      },
+      [owner, coSteward],
+    );
+
+    const state = await replayControlLog([ev0, ev1, ev2, ev3, ev4, ev5Quorum]);
+    expect(state.quorumThreshold).toBe(2);
+    expect(state.revokedDids.has(custodial.did)).toBe(true);
+    expect(state.members.has(custodial.did)).toBe(false);
+    expect(state.apps.has('appointments')).toBe(true);
+  });
+
+  it('wraps epoch keys via X25519 and encrypts/decrypts private app records', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const memberX25519 = generateX25519KeyPair();
+    const epochKey = generateEpochKey();
+
+    const wrapped = await wrapEpochKeyForRecipient(epochKey, memberX25519.publicKey, spaceKey.did, 1);
+    const unwrapped = await unwrapEpochKey(wrapped, memberX25519.privateKey, spaceKey.did, 1);
+    expect(unwrapped).toEqual(epochKey);
+
+    const ctx = { spaceDid: spaceKey.did, appId: 'appointments', epochId: 1 };
+    const plaintext = utf8ToBytes(JSON.stringify({ customer: 'Ana', slot: '2026-12-01T15:00Z' }));
+    const encrypted = await encryptAppRecord(plaintext, unwrapped, ctx);
+    const decrypted = await decryptAppRecord(encrypted, unwrapped, ctx);
+    expect(decrypted).toEqual(plaintext);
+  });
+});

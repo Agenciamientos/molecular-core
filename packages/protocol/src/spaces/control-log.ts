@@ -1,0 +1,323 @@
+import { ed25519 } from '@noble/curves/ed25519';
+import { z } from 'zod';
+
+import { fromBase64Url, sha256Base64Url, toBase64Url } from '../utils/bytes.js';
+import { canonicalJsonBytes } from '../utils/canonical-json.js';
+import type { Ed25519KeyPair } from '../identity/derivation.js';
+import { decodeEd25519DidKey, isValidEd25519DidKey } from '../identity/did-key.js';
+import { type SpaceRole, SpaceRoleSchema } from './capabilities.js';
+
+const DidKeySchema = z.string().refine(isValidEd25519DidKey, {
+  message: 'Invalid Ed25519 did:key.',
+});
+
+export const AppVisibilitySchema = z.enum(['private', 'public-read', 'public-dropbox']);
+export type AppVisibility = z.infer<typeof AppVisibilitySchema>;
+
+export const ControlEventSignatureSchema = z.object({
+  signerDid: DidKeySchema,
+  sig: z.string().min(1),
+});
+export type ControlEventSignature = z.infer<typeof ControlEventSignatureSchema>;
+
+const BaseControlEventSchema = z.object({
+  spaceDid: DidKeySchema,
+  seq: z.number().int().nonnegative(),
+  prev: z.array(z.string().min(1)),
+  timestamp: z.string().datetime(),
+  signatures: z.array(ControlEventSignatureSchema).min(1),
+});
+
+export const SpaceGenesisPayloadSchema = z.object({
+  stewards: z.array(DidKeySchema).min(1),
+  dropboxPubKey: z.string().min(1),
+  quorumThreshold: z.number().int().min(1).default(1),
+});
+
+export const MemberAddPayloadSchema = z.object({
+  targetDid: DidKeySchema,
+  role: SpaceRoleSchema,
+  kind: z.enum(['persona', 'device', 'custodial']).default('persona'),
+  allowedApps: z.array(z.string().min(1)).optional(),
+});
+
+export const MemberRevokePayloadSchema = z.object({
+  targetDid: DidKeySchema,
+  reason: z.string().max(200).optional(),
+});
+
+export const AppInstallPayloadSchema = z.object({
+  appId: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  schemaUri: z.string().url(),
+  visibility: z.array(AppVisibilitySchema).min(1),
+  allowedRoles: z.array(SpaceRoleSchema).min(1),
+});
+
+export const AppRemovePayloadSchema = z.object({
+  appId: z.string().min(1),
+});
+
+export const KeyRotatePayloadSchema = z.object({
+  epochId: z.number().int().min(1),
+  /** Map from recipient DID to base64url wrapped epoch key blob. */
+  wrappedKeys: z.record(z.string(), z.string().min(1)),
+});
+
+export const PolicyUpdatePayloadSchema = z.object({
+  quorumThreshold: z.number().int().min(1),
+});
+
+export const ControlEventSchema = z.discriminatedUnion('type', [
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/space.genesis/v1'),
+    payload: SpaceGenesisPayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/member.add/v1'),
+    payload: MemberAddPayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/member.revoke/v1'),
+    payload: MemberRevokePayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/app.install/v1'),
+    payload: AppInstallPayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/app.remove/v1'),
+    payload: AppRemovePayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/key.rotate/v1'),
+    payload: KeyRotatePayloadSchema,
+  }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/policy.update/v1'),
+    payload: PolicyUpdatePayloadSchema,
+  }),
+]);
+
+export type ControlEvent = z.infer<typeof ControlEventSchema>;
+export type UnsignedControlEvent = Omit<ControlEvent, 'signatures'>;
+
+export interface SpaceMemberRecord {
+  did: string;
+  role: SpaceRole;
+  kind: 'persona' | 'device' | 'custodial';
+  allowedApps?: string[];
+}
+
+export interface InstalledAppRecord {
+  appId: string;
+  schemaUri: string;
+  visibility: AppVisibility[];
+  allowedRoles: SpaceRole[];
+}
+
+export interface MaterializedSpaceState {
+  spaceDid: string;
+  dropboxPubKey: string;
+  quorumThreshold: number;
+  members: Map<string, SpaceMemberRecord>;
+  revokedDids: Set<string>;
+  apps: Map<string, InstalledAppRecord>;
+  currentEpochId: number;
+  lastSeq: number;
+  lastHash: string;
+}
+
+function unsignedControlEventBytes(event: UnsignedControlEvent): Uint8Array {
+  return canonicalJsonBytes({
+    type: event.type,
+    spaceDid: event.spaceDid,
+    seq: event.seq,
+    prev: event.prev,
+    timestamp: event.timestamp,
+    payload: event.payload,
+  });
+}
+
+export async function hashControlEvent(event: ControlEvent): Promise<string> {
+  return sha256Base64Url(canonicalJsonBytes(event));
+}
+
+export function signControlEvent(
+  unsigned: UnsignedControlEvent,
+  signers: Ed25519KeyPair[],
+): ControlEvent {
+  if (signers.length === 0) {
+    throw new Error('At least one signer is required to sign a control event.');
+  }
+
+  const payloadBytes = unsignedControlEventBytes(unsigned);
+  const signatures: ControlEventSignature[] = signers.map((signer) => ({
+    signerDid: signer.did,
+    sig: toBase64Url(ed25519.sign(payloadBytes, signer.privateKey)),
+  }));
+
+  return ControlEventSchema.parse({
+    ...unsigned,
+    signatures,
+  });
+}
+
+function verifySignatures(
+  event: ControlEvent,
+  authorizedSigners: ReadonlySet<string>,
+  requiredCount: number,
+): boolean {
+  const { signatures, ...unsigned } = event;
+  const payloadBytes = unsignedControlEventBytes(unsigned as UnsignedControlEvent);
+  const verifiedUniqueSigners = new Set<string>();
+
+  for (const entry of signatures) {
+    if (!authorizedSigners.has(entry.signerDid) || verifiedUniqueSigners.has(entry.signerDid)) {
+      continue;
+    }
+    try {
+      const pubKey = decodeEd25519DidKey(entry.signerDid);
+      const sigBytes = fromBase64Url(entry.sig);
+      if (ed25519.verify(sigBytes, payloadBytes, pubKey)) {
+        verifiedUniqueSigners.add(entry.signerDid);
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return verifiedUniqueSigners.size >= requiredCount;
+}
+
+/**
+ * Replays and cryptographically verifies an ordered Space Control Log (/_meta/control),
+ * enforcing genesis authority, hash chaining, steward revocations, and M-of-N quorum rules.
+ */
+export async function replayControlLog(rawEvents: unknown[]): Promise<MaterializedSpaceState> {
+  if (rawEvents.length === 0) {
+    throw new Error('Control log cannot be empty; missing space.genesis event.');
+  }
+
+  const genesis = ControlEventSchema.parse(rawEvents[0]);
+  if (genesis.type !== 'molecular/control/space.genesis/v1') {
+    throw new Error('First control log event must be space.genesis.');
+  }
+  if (genesis.seq !== 0 || genesis.prev.length !== 0) {
+    throw new Error('space.genesis must have seq=0 and empty prev array.');
+  }
+  if (!verifySignatures(genesis, new Set([genesis.spaceDid]), 1)) {
+    throw new Error('Invalid space.genesis signature: must be signed by spaceDid.');
+  }
+  if (genesis.payload.quorumThreshold > genesis.payload.stewards.length) {
+    throw new Error('Genesis quorumThreshold cannot exceed initial steward count.');
+  }
+
+  const members = new Map<string, SpaceMemberRecord>();
+  for (const stewardDid of genesis.payload.stewards) {
+    members.set(stewardDid, { did: stewardDid, role: 'steward', kind: 'persona' });
+  }
+
+  const state: MaterializedSpaceState = {
+    spaceDid: genesis.spaceDid,
+    dropboxPubKey: genesis.payload.dropboxPubKey,
+    quorumThreshold: genesis.payload.quorumThreshold,
+    members,
+    revokedDids: new Set<string>(),
+    apps: new Map<string, InstalledAppRecord>(),
+    currentEpochId: 0,
+    lastSeq: 0,
+    lastHash: await hashControlEvent(genesis),
+  };
+
+  for (let i = 1; i < rawEvents.length; i++) {
+    const event = ControlEventSchema.parse(rawEvents[i]);
+
+    if (event.spaceDid !== state.spaceDid) {
+      throw new Error(`Event seq=${event.seq} belongs to a different spaceDid.`);
+    }
+    if (event.seq !== state.lastSeq + 1) {
+      throw new Error(`Non-sequential control event: expected seq=${state.lastSeq + 1}, got ${event.seq}.`);
+    }
+    if (!event.prev.includes(state.lastHash)) {
+      throw new Error(`Broken causal hash chain at seq=${event.seq}.`);
+    }
+    if (event.type === 'molecular/control/space.genesis/v1') {
+      throw new Error('Duplicate space.genesis event is forbidden.');
+    }
+
+    const activeStewards = new Set<string>();
+    for (const [did, member] of state.members.entries()) {
+      if (member.role === 'steward' && !state.revokedDids.has(did)) {
+        activeStewards.add(did);
+      }
+    }
+
+    if (!verifySignatures(event, activeStewards, state.quorumThreshold)) {
+      throw new Error(
+        `Insufficient valid steward signatures at seq=${event.seq} (required quorum: ${state.quorumThreshold}).`,
+      );
+    }
+
+    switch (event.type) {
+      case 'molecular/control/member.add/v1': {
+        state.revokedDids.delete(event.payload.targetDid);
+        state.members.set(event.payload.targetDid, {
+          did: event.payload.targetDid,
+          role: event.payload.role,
+          kind: event.payload.kind,
+          ...(event.payload.allowedApps ? { allowedApps: event.payload.allowedApps } : {}),
+        });
+        break;
+      }
+      case 'molecular/control/member.revoke/v1': {
+        const remainingStewards = Array.from(state.members.values()).filter(
+          (m) => m.role === 'steward' && m.did !== event.payload.targetDid,
+        ).length;
+        if (remainingStewards < state.quorumThreshold) {
+          throw new Error(
+            `Cannot revoke ${event.payload.targetDid}: would drop active stewards below quorumThreshold (${state.quorumThreshold}).`,
+          );
+        }
+        state.members.delete(event.payload.targetDid);
+        state.revokedDids.add(event.payload.targetDid);
+        break;
+      }
+      case 'molecular/control/app.install/v1': {
+        state.apps.set(event.payload.appId, {
+          appId: event.payload.appId,
+          schemaUri: event.payload.schemaUri,
+          visibility: event.payload.visibility,
+          allowedRoles: event.payload.allowedRoles,
+        });
+        break;
+      }
+      case 'molecular/control/app.remove/v1': {
+        state.apps.delete(event.payload.appId);
+        break;
+      }
+      case 'molecular/control/key.rotate/v1': {
+        if (event.payload.epochId !== state.currentEpochId + 1) {
+          throw new Error(
+            `Invalid key.rotate epochId: expected ${state.currentEpochId + 1}, got ${event.payload.epochId}.`,
+          );
+        }
+        state.currentEpochId = event.payload.epochId;
+        break;
+      }
+      case 'molecular/control/policy.update/v1': {
+        if (event.payload.quorumThreshold > activeStewards.size) {
+          throw new Error(
+            `quorumThreshold (${event.payload.quorumThreshold}) cannot exceed active steward count (${activeStewards.size}).`,
+          );
+        }
+        state.quorumThreshold = event.payload.quorumThreshold;
+        break;
+      }
+    }
+
+    state.lastSeq = event.seq;
+    state.lastHash = await hashControlEvent(event);
+  }
+
+  return state;
+}

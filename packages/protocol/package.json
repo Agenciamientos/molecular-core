@@ -1,0 +1,29 @@
+{
+  "name": "@molecular/protocol",
+  "version": "0.1.0",
+  "description": "Open, framework- and engine-agnostic P2P protocol primitives for Molecular (DIDs, Personas, Spaces, Capabilities, HPKE Drop-Box, Storefront schemas, and SpaceStore/Shim contracts).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hpke/core": "^1.7.4",
+    "@noble/curves": "^1.8.1",
+    "@scure/base": "^1.2.4",
+    "@scure/bip39": "^1.5.4",
+    "zod": "^3.24.2"
+  }
+}
