@@ -57,5 +57,34 @@ describe('Spec 03 — Public Storefront Schema', () => {
     });
 
     expect(xssAttempt.success).toBe(false);
+
+    // Loopback http://localhost is permitted for local dev, while remote http:// is rejected
+    const loopbackAllowed = SiteDocumentSchema.safeParse({
+      version: 1,
+      spaceDid: space.did,
+      dropboxPubKey: toBase64Url(dropbox.publicKey),
+      profile: {
+        name: 'Local Dev Clinic',
+        timezone: 'UTC',
+        logoUrl: 'http://localhost:5173/media/logo.webp',
+      },
+      services: [],
+      openingHours: [],
+    });
+    expect(loopbackAllowed.success).toBe(true);
+
+    const remoteHttpRejected = SiteDocumentSchema.safeParse({
+      version: 1,
+      spaceDid: space.did,
+      dropboxPubKey: toBase64Url(dropbox.publicKey),
+      profile: {
+        name: 'Remote Insecure',
+        timezone: 'UTC',
+        logoUrl: 'http://localhost.evil.example/logo.webp',
+      },
+      services: [],
+      openingHours: [],
+    });
+    expect(remoteHttpRejected.success).toBe(false);
   });
 });

@@ -14,11 +14,30 @@ const SafeTextSchema = (maxLength: number) =>
       message: 'Raw HTML tags or inline event handlers are not permitted on free-tier storefronts.',
     });
 
+function isSafeMediaUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'https:') {
+      return true;
+    }
+    if (parsed.protocol === 'http:') {
+      return (
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname === '[::1]'
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const SafeHttpsUrlSchema = z
   .string()
   .url()
-  .refine((value) => value.startsWith('https://'), {
-    message: 'Storefront media URLs must use https://.',
+  .refine(isSafeMediaUrl, {
+    message: 'Storefront media URLs must use https:// (or loopback http://localhost for local dev).',
   });
 
 const DidKeySchema = z.string().refine(isValidEd25519DidKey, {
