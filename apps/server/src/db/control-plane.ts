@@ -1,0 +1,730 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+
+import type { PlanTier, QuotaStatus } from '@molecular/protocol';
+
+import { runControlPlaneMigrations } from './migrations.js';
+import { openSqliteDatabase, withTransaction } from './sqlite.js';
+
+export interface AccountRow {
+  id: string;
+  auth_did: string;
+  email: string | null;
+  plan_tier: PlanTier;
+  nvme_limit_bytes: number;
+  s3_limit_bytes: number;
+  status: 'active' | 'suspended';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SpaceRow {
+  space_did: string;
+  account_id: string;
+  subdomain: string | null;
+  custom_domain: string | null;
+  nvme_used_bytes: number;
+  s3_used_bytes: number;
+  status: 'active' | 'takedown';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthChallengeRow {
+  nonce: string;
+  auth_did: string;
+  origin: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface SessionRow {
+  token_hash: string;
+  account_id: string;
+  auth_did: string;
+  mode: 'sovereign' | 'custodial';
+  expires_at: string;
+  created_at: string;
+}
+
+export interface CustodialVaultRow {
+  account_id: string;
+  custodial_did: string;
+  envelope_key_id: string;
+  wrapped_dek: string;
+  vault_iv: string;
+  vault_ciphertext: string;
+  pin_wrapped_vault_json: string | null;
+  magic_token_hash: string | null;
+  magic_token_expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InboxBufferRow {
+  id: string;
+  space_did: string;
+  envelope_json: string;
+  size_bytes: number;
+  received_at: string;
+  expires_at: string;
+}
+
+export interface PushSubscriptionRow {
+  id: string;
+  space_did: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: string;
+}
+
+export interface MediaAssetRow {
+  id: string;
+  space_did: string;
+  s3_key: string;
+  public_url: string;
+  content_type: string;
+  visibility: 'public' | 'encrypted-blob';
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface MediaUploadGrantRow {
+  grant_id: string;
+  space_did: string;
+  account_id: string;
+  asset_id: string;
+  s3_key: string;
+  public_url: string;
+  expected_content_type: string;
+  max_bytes: number;
+  visibility: 'public' | 'encrypted-blob';
+  expires_at: string;
+  consumed_at: string | null;
+  created_at: string;
+}
+
+export type BlocklistKind = 'space_did' | 'subdomain' | 'account_id' | 'ip';
+
+export class ControlPlaneDb {
+  public readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    this.db = openSqliteDatabase(dbPath);
+    runControlPlaneMigrations(this.db);
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+
+  // --- Blocklist ---
+
+  public isBlocked(kind: BlocklistKind, value: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM blocklist WHERE kind = ? AND value = ?')
+      .get(kind, value);
+    return row !== undefined;
+  }
+
+  public addToBlocklist(kind: BlocklistKind, value: string, reason: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO blocklist (kind, value, reason, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(kind, value) DO UPDATE SET reason = excluded.reason`,
+      )
+      .run(kind, value, reason, new Date().toISOString());
+  }
+
+  // --- Accounts ---
+
+  public findAccountById(id: string): AccountRow | null {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as
+      | AccountRow
+      | undefined;
+    return row ?? null;
+  }
+
+  public findAccountByAuthDid(authDid: string): AccountRow | null {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE auth_did = ?').get(authDid) as
+      | AccountRow
+      | undefined;
+    return row ?? null;
+  }
+
+  public findAccountByEmail(email: string): AccountRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM accounts WHERE email = ?')
+      .get(email.toLowerCase()) as AccountRow | undefined;
+    return row ?? null;
+  }
+
+  public createOrGetAccountByAuthDid(options: {
+    authDid: string;
+    email?: string | null;
+    nvmeLimitBytes: number;
+    s3LimitBytes: number;
+  }): AccountRow {
+    const existing = this.findAccountByAuthDid(options.authDid);
+    if (existing) {
+      return existing;
+    }
+
+    const now = new Date().toISOString();
+    const id = `acct_${crypto.randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO accounts (id, auth_did, email, plan_tier, nvme_limit_bytes, s3_limit_bytes, status, created_at, updated_at)
+         VALUES (?, ?, ?, 'free', ?, ?, 'active', ?, ?)`,
+      )
+      .run(
+        id,
+        options.authDid,
+        options.email ? options.email.toLowerCase() : null,
+        options.nvmeLimitBytes,
+        options.s3LimitBytes,
+        now,
+        now,
+      );
+
+    return this.findAccountById(id)!;
+  }
+
+  public updateAccountLimits(
+    accountId: string,
+    updates: { planTier?: PlanTier; nvmeLimitBytes?: number; s3LimitBytes?: number },
+  ): AccountRow | null {
+    const existing = this.findAccountById(accountId);
+    if (!existing) {
+      return null;
+    }
+    this.db
+      .prepare(
+        `UPDATE accounts
+         SET plan_tier = ?, nvme_limit_bytes = ?, s3_limit_bytes = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        updates.planTier ?? existing.plan_tier,
+        updates.nvmeLimitBytes ?? existing.nvme_limit_bytes,
+        updates.s3LimitBytes ?? existing.s3_limit_bytes,
+        new Date().toISOString(),
+        accountId,
+      );
+    return this.findAccountById(accountId);
+  }
+
+  public getAccountQuota(accountId: string): QuotaStatus | null {
+    const account = this.findAccountById(accountId);
+    if (!account) {
+      return null;
+    }
+    const totals = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(nvme_used_bytes), 0) AS nvme_used,
+           COALESCE(SUM(s3_used_bytes), 0) AS s3_used
+         FROM spaces
+         WHERE account_id = ? AND status = 'active'`,
+      )
+      .get(accountId) as { nvme_used: number; s3_used: number };
+
+    return {
+      planTier: account.plan_tier,
+      nvmeUsedBytes: Number(totals.nvme_used),
+      nvmeLimitBytes: Number(account.nvme_limit_bytes),
+      s3UsedBytes: Number(totals.s3_used),
+      s3LimitBytes: Number(account.s3_limit_bytes),
+    };
+  }
+
+  // --- Spaces ---
+
+  public findSpaceByDid(spaceDid: string): SpaceRow | null {
+    const row = this.db.prepare('SELECT * FROM spaces WHERE space_did = ?').get(spaceDid) as
+      | SpaceRow
+      | undefined;
+    return row ?? null;
+  }
+
+  public findSpaceBySubdomain(subdomain: string): SpaceRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM spaces WHERE subdomain = ?')
+      .get(subdomain.toLowerCase()) as SpaceRow | undefined;
+    return row ?? null;
+  }
+
+  public findSpaceByCustomDomain(domain: string): SpaceRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM spaces WHERE custom_domain = ?')
+      .get(domain.toLowerCase()) as SpaceRow | undefined;
+    return row ?? null;
+  }
+
+  public listSpacesByAccount(accountId: string): SpaceRow[] {
+    return this.db
+      .prepare('SELECT * FROM spaces WHERE account_id = ? ORDER BY created_at ASC')
+      .all(accountId) as unknown as SpaceRow[];
+  }
+
+  public registerSpace(options: {
+    spaceDid: string;
+    accountId: string;
+    subdomain?: string | null;
+  }): SpaceRow {
+    const now = new Date().toISOString();
+    const subdomain = options.subdomain ? options.subdomain.toLowerCase() : null;
+    this.db
+      .prepare(
+        `INSERT INTO spaces (space_did, account_id, subdomain, custom_domain, nvme_used_bytes, s3_used_bytes, status, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, 0, 0, 'active', ?, ?)`,
+      )
+      .run(options.spaceDid, options.accountId, subdomain, now, now);
+
+    return this.findSpaceByDid(options.spaceDid)!;
+  }
+
+  public updateSpaceNvmeBytes(spaceDid: string, nvmeUsedBytes: number): void {
+    this.db
+      .prepare('UPDATE spaces SET nvme_used_bytes = ?, updated_at = ? WHERE space_did = ?')
+      .run(Math.max(0, Math.floor(nvmeUsedBytes)), new Date().toISOString(), spaceDid);
+  }
+
+  public recomputeSpaceS3Bytes(spaceDid: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(SUM(size_bytes), 0) AS total FROM media_assets WHERE space_did = ?')
+      .get(spaceDid) as { total: number };
+    const total = Number(row.total);
+    this.db
+      .prepare('UPDATE spaces SET s3_used_bytes = ?, updated_at = ? WHERE space_did = ?')
+      .run(total, new Date().toISOString(), spaceDid);
+    return total;
+  }
+
+  public setSpaceStatus(spaceDid: string, status: 'active' | 'takedown'): void {
+    this.db
+      .prepare('UPDATE spaces SET status = ?, updated_at = ? WHERE space_did = ?')
+      .run(status, new Date().toISOString(), spaceDid);
+  }
+
+  // --- Auth Challenges & Sessions ---
+
+  public createAuthChallenge(options: {
+    nonce: string;
+    authDid: string;
+    origin: string;
+    expiresAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO auth_challenges (nonce, auth_did, origin, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.nonce,
+        options.authDid,
+        options.origin,
+        options.expiresAt,
+        new Date().toISOString(),
+      );
+  }
+
+  /**
+   * Atomically consumes a challenge nonce (single-use) so replays are impossible.
+   */
+  public consumeAuthChallenge(nonce: string, authDid: string): AuthChallengeRow | null {
+    return withTransaction(this.db, () => {
+      const row = this.db
+        .prepare('SELECT * FROM auth_challenges WHERE nonce = ? AND auth_did = ?')
+        .get(nonce, authDid) as AuthChallengeRow | undefined;
+      if (!row) {
+        return null;
+      }
+      this.db.prepare('DELETE FROM auth_challenges WHERE nonce = ?').run(nonce);
+      return row;
+    });
+  }
+
+  public createSession(options: {
+    tokenHash: string;
+    accountId: string;
+    authDid: string;
+    mode: 'sovereign' | 'custodial';
+    expiresAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO sessions (token_hash, account_id, auth_did, mode, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.tokenHash,
+        options.accountId,
+        options.authDid,
+        options.mode,
+        options.expiresAt,
+        new Date().toISOString(),
+      );
+  }
+
+  public findSessionByTokenHash(tokenHash: string): SessionRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM sessions WHERE token_hash = ?')
+      .get(tokenHash) as SessionRow | undefined;
+    return row ?? null;
+  }
+
+  public deleteSession(tokenHash: string): void {
+    this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  // --- Custodial Vaults ---
+
+  public findCustodialVault(accountId: string): CustodialVaultRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM custodial_vaults WHERE account_id = ?')
+      .get(accountId) as CustodialVaultRow | undefined;
+    return row ?? null;
+  }
+
+  public upsertCustodialVault(options: {
+    accountId: string;
+    custodialDid: string;
+    envelopeKeyId: string;
+    wrappedDek: string;
+    vaultIv: string;
+    vaultCiphertext: string;
+    pinWrappedVaultJson?: string | null;
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO custodial_vaults (
+           account_id, custodial_did, envelope_key_id, wrapped_dek, vault_iv, vault_ciphertext,
+           pin_wrapped_vault_json, magic_token_hash, magic_token_expires_at, revoked_at, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+           custodial_did = excluded.custodial_did,
+           envelope_key_id = excluded.envelope_key_id,
+           wrapped_dek = excluded.wrapped_dek,
+           vault_iv = excluded.vault_iv,
+           vault_ciphertext = excluded.vault_ciphertext,
+           pin_wrapped_vault_json = excluded.pin_wrapped_vault_json,
+           revoked_at = NULL,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        options.accountId,
+        options.custodialDid,
+        options.envelopeKeyId,
+        options.wrappedDek,
+        options.vaultIv,
+        options.vaultCiphertext,
+        options.pinWrappedVaultJson ?? null,
+        now,
+        now,
+      );
+  }
+
+  public setMagicLinkToken(accountId: string, tokenHash: string, expiresAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE custodial_vaults
+         SET magic_token_hash = ?, magic_token_expires_at = ?, updated_at = ?
+         WHERE account_id = ?`,
+      )
+      .run(tokenHash, expiresAt, new Date().toISOString(), accountId);
+  }
+
+  public clearMagicLinkToken(accountId: string): void {
+    this.db
+      .prepare(
+        `UPDATE custodial_vaults
+         SET magic_token_hash = NULL, magic_token_expires_at = NULL, updated_at = ?
+         WHERE account_id = ?`,
+      )
+      .run(new Date().toISOString(), accountId);
+  }
+
+  public setPinWrappedVault(accountId: string, pinWrappedVaultJson: string): void {
+    this.db
+      .prepare(
+        `UPDATE custodial_vaults
+         SET pin_wrapped_vault_json = ?,
+             wrapped_dek = '',
+             vault_iv = '',
+             vault_ciphertext = '',
+             updated_at = ?
+         WHERE account_id = ?`,
+      )
+      .run(pinWrappedVaultJson, new Date().toISOString(), accountId);
+  }
+
+  public revokeCustodialVault(accountId: string, revokedAt: string): void {
+    this.db
+      .prepare(
+        `UPDATE custodial_vaults
+         SET wrapped_dek = '',
+             vault_iv = '',
+             vault_ciphertext = '',
+             pin_wrapped_vault_json = NULL,
+             magic_token_hash = NULL,
+             magic_token_expires_at = NULL,
+             revoked_at = ?,
+             updated_at = ?
+         WHERE account_id = ?`,
+      )
+      .run(revokedAt, revokedAt, accountId);
+  }
+
+  // --- Drop-Box Inbox Buffer ---
+
+  public countPendingDropBox(spaceDid: string, nowIso: string = new Date().toISOString()): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM inbox_buffer WHERE space_did = ? AND expires_at > ?')
+      .get(spaceDid, nowIso) as { count: number };
+    return Number(row.count);
+  }
+
+  public insertDropBoxItem(options: {
+    id: string;
+    spaceDid: string;
+    envelopeJson: string;
+    sizeBytes: number;
+    receivedAt: string;
+    expiresAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO inbox_buffer (id, space_did, envelope_json, size_bytes, received_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        options.id,
+        options.spaceDid,
+        options.envelopeJson,
+        options.sizeBytes,
+        options.receivedAt,
+        options.expiresAt,
+      );
+  }
+
+  public listPendingDropBox(
+    spaceDid: string,
+    nowIso: string = new Date().toISOString(),
+  ): InboxBufferRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM inbox_buffer
+         WHERE space_did = ? AND expires_at > ?
+         ORDER BY received_at ASC`,
+      )
+      .all(spaceDid, nowIso) as unknown as InboxBufferRow[];
+  }
+
+  public deleteDropBoxItem(spaceDid: string, itemId: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM inbox_buffer WHERE space_did = ? AND id = ?')
+      .run(spaceDid, itemId);
+    return Number(result.changes) > 0;
+  }
+
+  // --- Push Subscriptions ---
+
+  public upsertPushSubscription(options: {
+    spaceDid: string;
+    endpoint: string;
+    p256dh: string;
+    auth: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO push_subscriptions (id, space_did, endpoint, p256dh, auth, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(space_did, endpoint) DO UPDATE SET
+           p256dh = excluded.p256dh,
+           auth = excluded.auth`,
+      )
+      .run(
+        `push_${crypto.randomUUID()}`,
+        options.spaceDid,
+        options.endpoint,
+        options.p256dh,
+        options.auth,
+        new Date().toISOString(),
+      );
+  }
+
+  public listPushSubscriptions(spaceDid: string): PushSubscriptionRow[] {
+    return this.db
+      .prepare('SELECT * FROM push_subscriptions WHERE space_did = ?')
+      .all(spaceDid) as unknown as PushSubscriptionRow[];
+  }
+
+  public deletePushSubscriptionById(id: string): void {
+    this.db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
+  }
+
+  // --- Media Grants & Assets ---
+
+  public createMediaUploadGrant(grant: Omit<MediaUploadGrantRow, 'consumed_at' | 'created_at'>): void {
+    this.db
+      .prepare(
+        `INSERT INTO media_upload_grants (
+           grant_id, space_did, account_id, asset_id, s3_key, public_url,
+           expected_content_type, max_bytes, visibility, expires_at, consumed_at, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(
+        grant.grant_id,
+        grant.space_did,
+        grant.account_id,
+        grant.asset_id,
+        grant.s3_key,
+        grant.public_url,
+        grant.expected_content_type,
+        grant.max_bytes,
+        grant.visibility,
+        grant.expires_at,
+        new Date().toISOString(),
+      );
+  }
+
+  public findMediaUploadGrant(grantId: string): MediaUploadGrantRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM media_upload_grants WHERE grant_id = ?')
+      .get(grantId) as MediaUploadGrantRow | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Atomically verifies quota, consumes the upload grant, records the media asset,
+   * and updates the space's S3 usage. Returns false if quota would be exceeded or grant already used.
+   */
+  public commitMediaUpload(options: {
+    grantId: string;
+    contentType: string;
+    finalSizeBytes: number;
+  }): { ok: true; s3UsedBytes: number; s3LimitBytes: number } | { ok: false; reason: string } {
+    return withTransaction(this.db, () => {
+      const grant = this.findMediaUploadGrant(options.grantId);
+      if (!grant) {
+        return { ok: false, reason: 'Upload grant not found.' };
+      }
+      if (grant.consumed_at !== null) {
+        return { ok: false, reason: 'Upload grant already consumed.' };
+      }
+      if (Date.parse(grant.expires_at) <= Date.now()) {
+        return { ok: false, reason: 'Upload grant expired.' };
+      }
+
+      const quota = this.getAccountQuota(grant.account_id);
+      if (!quota) {
+        return { ok: false, reason: 'Account not found.' };
+      }
+      if (quota.s3UsedBytes + options.finalSizeBytes > quota.s3LimitBytes) {
+        return { ok: false, reason: 'S3 storage quota exceeded.' };
+      }
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare('UPDATE media_upload_grants SET consumed_at = ? WHERE grant_id = ?')
+        .run(now, grant.grant_id);
+
+      this.db
+        .prepare(
+          `INSERT INTO media_assets (id, space_did, s3_key, public_url, content_type, visibility, size_bytes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          grant.asset_id,
+          grant.space_did,
+          grant.s3_key,
+          grant.public_url,
+          options.contentType,
+          grant.visibility,
+          options.finalSizeBytes,
+          now,
+        );
+
+      this.recomputeSpaceS3Bytes(grant.space_did);
+      const updatedQuota = this.getAccountQuota(grant.account_id)!;
+      return {
+        ok: true,
+        s3UsedBytes: updatedQuota.s3UsedBytes,
+        s3LimitBytes: updatedQuota.s3LimitBytes,
+      };
+    });
+  }
+
+  public findMediaAssetByPublicUrl(spaceDid: string, publicUrl: string): MediaAssetRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM media_assets WHERE space_did = ? AND public_url = ?')
+      .get(spaceDid, publicUrl) as MediaAssetRow | undefined;
+    return row ?? null;
+  }
+
+  public deleteMediaAsset(spaceDid: string, assetId: string): boolean {
+    return withTransaction(this.db, () => {
+      const result = this.db
+        .prepare('DELETE FROM media_assets WHERE space_did = ? AND id = ?')
+        .run(spaceDid, assetId);
+      if (Number(result.changes) === 0) {
+        return false;
+      }
+      this.recomputeSpaceS3Bytes(spaceDid);
+      return true;
+    });
+  }
+
+  // --- Audit & Periodic Sweeps ---
+
+  public writeAuditLog(entry: {
+    actor: string;
+    action: string;
+    targetType: string;
+    targetId: string;
+    metadata?: Record<string, unknown>;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO admin_audit_log (id, actor, action, target_type, target_id, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `aud_${crypto.randomUUID()}`,
+        entry.actor,
+        entry.action,
+        entry.targetType,
+        entry.targetId,
+        JSON.stringify(entry.metadata ?? {}),
+        new Date().toISOString(),
+      );
+  }
+
+  public sweepExpired(nowIso: string = new Date().toISOString()): {
+    challenges: number;
+    sessions: number;
+    inboxItems: number;
+    mediaGrants: number;
+  } {
+    const challenges = Number(
+      this.db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').run(nowIso).changes,
+    );
+    const sessions = Number(
+      this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso).changes,
+    );
+    const inboxItems = Number(
+      this.db.prepare('DELETE FROM inbox_buffer WHERE expires_at <= ?').run(nowIso).changes,
+    );
+    const mediaGrants = Number(
+      this.db.prepare('DELETE FROM media_upload_grants WHERE expires_at <= ?').run(nowIso).changes,
+    );
+    return { challenges, sessions, inboxItems, mediaGrants };
+  }
+}

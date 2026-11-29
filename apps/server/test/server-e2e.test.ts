@@ -1,0 +1,464 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { AppointmentsApp, BOOKING_REQUEST_SCHEMA_URI } from '@molecular/app-appointments';
+import { SpaceClient, WillowSpaceStore } from '@molecular/core';
+import {
+  generateEd25519KeyPair,
+  generateX25519KeyPair,
+  sealDropBoxEnvelope,
+  type SiteDocument,
+  toBase64Url,
+} from '@molecular/protocol';
+import {
+  CustodialIdentityShim,
+  HttpDropBoxShim,
+  HttpMediaShim,
+  QuotaExceededError,
+  ShimHttpClient,
+  ShimHttpError,
+  solvePowChallenge,
+  SovereignIdentityShim,
+  submitDropBoxEnvelope,
+  WebSocketRelaySyncShim,
+} from '@molecular/shims';
+import sharp from 'sharp';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  createMolecularServer,
+  MemoryMailer,
+  MemoryObjectStorageAdapter,
+  MemoryPushSender,
+  type MolecularServerInstance,
+} from '../src/index.js';
+
+const activeServers: MolecularServerInstance[] = [];
+const tempDirs: string[] = [];
+
+async function startTestServer(overrides?: {
+  defaultFreeNvmeBytes?: number;
+  defaultFreeS3Bytes?: number;
+  powDifficulty?: number;
+  botMode?: 'none' | 'pow';
+}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molecular-srv-e2e-'));
+  tempDirs.push(dir);
+
+  const mailer = new MemoryMailer();
+  const pushSender = new MemoryPushSender();
+  const objectStorage = new MemoryObjectStorageAdapter();
+
+  const server = await createMolecularServer({
+    config: {
+      host: '127.0.0.1',
+      port: 0,
+      coreDomain: 'app.localhost',
+      storefrontDomain: 'sites.localhost',
+      dataDir: dir,
+      allowDevHostHeader: true,
+      defaultFreeNvmeBytes: overrides?.defaultFreeNvmeBytes ?? 2 * 1024 * 1024,
+      defaultFreeS3Bytes: overrides?.defaultFreeS3Bytes ?? 10 * 1024 * 1024,
+      botChallenge: {
+        mode: overrides?.botMode ?? 'pow',
+        powDifficulty: overrides?.powDifficulty ?? 8,
+      },
+    },
+    mailer,
+    pushSender,
+    objectStorage,
+  });
+
+  const baseUrl = await server.start();
+  // Update publicBaseUrl to match ephemeral bound port for media upload grants
+  server.config.publicBaseUrl = baseUrl;
+  activeServers.push(server);
+
+  return { server, baseUrl, mailer, pushSender, objectStorage };
+}
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop()!;
+    await srv.close();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function createSampleSpace() {
+  const spaceKey = generateEd25519KeyPair();
+  const steward = generateEd25519KeyPair();
+  const stewardX25519 = generateX25519KeyPair();
+  const dropboxKey = generateX25519KeyPair();
+
+  const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+  const client = await SpaceClient.createSpace({
+    store,
+    spaceKeyPair: spaceKey,
+    initialSteward: steward,
+    initialStewardX25519: stewardX25519,
+    dropboxKeyPair: dropboxKey,
+    initialApps: [
+      {
+        appId: 'storefront',
+        schemaUri: 'https://molecular.spec/apps/storefront/site.v1.schema.json',
+        visibility: ['public-read'],
+        allowedRoles: ['steward'],
+      },
+      {
+        appId: 'appointments',
+        schemaUri: BOOKING_REQUEST_SCHEMA_URI,
+        visibility: ['private', 'public-dropbox'],
+        allowedRoles: ['steward'],
+      },
+    ],
+  });
+
+  return { spaceKey, steward, stewardX25519, dropboxKey, store, client };
+}
+
+describe('Single-VPS Helper Server + Client Shims E2E', () => {
+  it('authenticates sovereign keys, blind-seeds over WebSocket, renders subdomain site.json with strict isolation, and recovers on a fresh device', async () => {
+    const { baseUrl } = await startTestServer();
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    await identity.unlock();
+
+    expect(identity.getSessionToken()).toBeTruthy();
+
+    const { spaceKey, steward, stewardX25519, dropboxKey, store, client } =
+      await createSampleSpace();
+    const appointments = new AppointmentsApp(client);
+
+    const siteDoc: SiteDocument = {
+      version: 1,
+      spaceDid: spaceKey.did,
+      dropboxPubKey: toBase64Url(dropboxKey.publicKey),
+      profile: {
+        name: 'Clínica Dental Pérez',
+        tagline: 'Odontología preventiva & estética',
+        locale: 'es-GT',
+        timezone: 'America/Guatemala',
+      },
+      services: [
+        {
+          id: 'svc-checkup',
+          name: 'Consulta General',
+          description: 'Revisión completa.',
+          durationMinutes: 30,
+          price: { amount: 25, currency: 'USD' },
+        },
+      ],
+      openingHours: [
+        { dayOfWeek: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], opens: '09:00', closes: '17:00' },
+      ],
+      busySlots: [],
+      contactEnabled: true,
+    };
+    await appointments.saveStorefront(siteDoc);
+    await client.putAppJson('notes', 'private-1', { secret: 'Owner Eyes Only' }, 'private');
+
+    // Register space + claim subdomain
+    const relay = new WebSocketRelaySyncShim({ httpClient });
+    const registered = await relay.registerSpace({
+      spaceDid: spaceKey.did,
+      subdomain: 'clinicaperez',
+    });
+    expect(registered.subdomain).toBe('clinicaperez');
+
+    // Sync local store -> VPS blind seeder over WebSocket
+    const transport = await relay.connect([spaceKey.did]);
+    await store.sync(transport);
+    await relay.disconnect();
+
+    // 1. Subdomain HTTP gateway renders validated site.json with JSON-LD & strict CSP
+    const storefrontRes = await fetch(`${baseUrl}/`, {
+      headers: { 'x-molecular-host': 'clinicaperez.sites.localhost' },
+    });
+    expect(storefrontRes.status).toBe(200);
+    expect(storefrontRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await storefrontRes.text();
+    expect(html).toContain('Clínica Dental Pérez');
+    expect(html).toContain('application/ld+json');
+    expect(html).toContain('LocalBusiness');
+    expect(html).not.toContain('Owner Eyes Only');
+
+    // 2. Two-domain isolation: core API endpoints must NOT be accessible on storefront host
+    const isolatedApiRes = await fetch(`${baseUrl}/api/v1/account/quota`, {
+      headers: {
+        'x-molecular-host': 'clinicaperez.sites.localhost',
+        Authorization: `Bearer ${identity.getSessionToken()}`,
+      },
+    });
+    expect(isolatedApiRes.status).toBe(404);
+
+    // 3. Fresh device recovers encrypted private data from blind seeder
+    const freshStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    const transport2 = await relay.connect([spaceKey.did]);
+    await freshStore.sync(transport2);
+    await relay.disconnect();
+
+    const recoveredClient = new SpaceClient({
+      store: freshStore,
+      actor: steward,
+      actorX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+    const recoveredSecret = await recoveredClient.getAppJson<{ secret: string }>(
+      'notes',
+      'private-1',
+      'private',
+    );
+    expect(recoveredSecret).toEqual({ secret: 'Owner Eyes Only' });
+  });
+
+  it('enforces per-account NVMe quotas and physically reclaims server disk space after Willow prefix pruning', async () => {
+    const { baseUrl } = await startTestServer({ defaultFreeNvmeBytes: 8_000 });
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    await identity.unlock();
+
+    const { spaceKey, store, client } = await createSampleSpace();
+    const relay = new WebSocketRelaySyncShim({ httpClient });
+    await relay.registerSpace({ spaceDid: spaceKey.did });
+
+    // Initial sync within quota
+    await client.putAppJson('notes', 'item-1', { text: 'X'.repeat(2_000) }, 'private');
+    const t1 = await relay.connect([spaceKey.did]);
+    await store.sync(t1);
+
+    const quotaAfterInitial = await relay.getQuotaStatus();
+    expect(quotaAfterInitial.nvmeUsedBytes).toBeGreaterThan(2_000);
+    expect(quotaAfterInitial.nvmeLimitBytes).toBe(8_000);
+
+    // Push oversized write exceeding 8 KB quota -> server rejects with quota_exceeded frame
+    await client.putAppJson('notes', 'huge', { text: 'Y'.repeat(10_000) }, 'private');
+    const quotaRejections: QuotaExceededError[] = [];
+    relay.onQuotaRejection((err) => quotaRejections.push(err));
+
+    const oversizedArchive = await store.exportArchive();
+    await t1.send(oversizedArchive);
+
+    // Wait briefly for server quota_exceeded response frame
+    await new Promise((r) => setTimeout(r, 80));
+    expect(quotaRejections.length).toBe(1);
+    expect(quotaRejections[0]!.nvmeLimitBytes).toBe(8_000);
+
+    // Now prune /apps/notes locally and sync the 0-byte prune tombstone -> must succeed and reclaim physical bytes!
+    await store.prune('/apps/notes');
+    await store.sync(t1);
+    await relay.disconnect();
+
+    await relay.requestServerPrune(spaceKey.did, '/apps/notes');
+    const quotaAfterPrune = await relay.getQuotaStatus();
+    expect(quotaAfterPrune.nvmeUsedBytes).toBeLessThan(quotaAfterInitial.nvmeUsedBytes);
+  });
+
+  it('handles generic HPKE Drop-Box ingress with PoW challenge, content-free VAPID push, stale subscription cleanup, and signed ACK deletion', async () => {
+    const { baseUrl, pushSender } = await startTestServer({ botMode: 'pow', powDifficulty: 8 });
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    await identity.unlock();
+
+    const { spaceKey, steward, dropboxKey, store, client } = await createSampleSpace();
+    const relay = new WebSocketRelaySyncShim({ httpClient });
+    await relay.registerSpace({ spaceDid: spaceKey.did, subdomain: 'barber' });
+
+    // Sync control log to blind seeder so ACK signature authorization is verified against Space membership
+    const transport = await relay.connect([spaceKey.did]);
+    await store.sync(transport);
+    await relay.disconnect();
+
+    const dropboxShim = new HttpDropBoxShim({ httpClient, ackSigner: steward });
+    expect((await dropboxShim.getVapidPublicKey()).enabled).toBe(true);
+
+    // Register one active push subscription and one stale (410) subscription
+    await dropboxShim.registerWebPush(spaceKey.did, {
+      endpoint: 'https://push.example/active-1',
+      keys: { p256dh: 'p256dh-key-1', auth: 'auth-key-1' },
+    });
+    await dropboxShim.registerWebPush(spaceKey.did, {
+      endpoint: 'https://push.example/stale-410',
+      keys: { p256dh: 'p256dh-key-2', auth: 'auth-key-2' },
+    });
+    pushSender.staleEndpoints.add('https://push.example/stale-410');
+
+    // Visitor seals HPKE booking envelope
+    const envelope = await sealDropBoxEnvelope({
+      spaceDid: spaceKey.did,
+      recipientX25519PublicKey: dropboxKey.publicKey,
+      payload: {
+        appId: 'appointments',
+        schema: BOOKING_REQUEST_SCHEMA_URI,
+        senderDid: null,
+        body: {
+          serviceId: 'svc-cut',
+          requestedStart: '2026-12-05T14:00:00Z',
+          durationMinutes: 30,
+          customerName: 'Ana López',
+          contact: '+502 5555-1234',
+        },
+      },
+    });
+
+    // Reject missing bot challenge
+    await expect(
+      submitDropBoxEnvelope({
+        endpointUrl: `${baseUrl}/api/dropbox`,
+        envelope,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'BOT_CHALLENGE_FAILED' });
+
+    // Solve PoW and submit
+    const pow = await solvePowChallenge({
+      spaceDid: spaceKey.did,
+      challenge: 'booking-req-1',
+      difficulty: 8,
+    });
+    const submitted = await submitDropBoxEnvelope({
+      endpointUrl: `${baseUrl}/api/dropbox`,
+      envelope,
+      botChallenge: pow,
+    });
+    expect(submitted.id).toMatch(/^dbx_/);
+
+    // Verify content-free VAPID push alert delivered (no PII!) and stale endpoint pruned
+    expect(pushSender.delivered).toHaveLength(1);
+    expect(pushSender.delivered[0]!.payload).toEqual({
+      type: 'molecular/dropbox-wake/v1',
+      spaceDid: spaceKey.did,
+    });
+
+    // Owner pulls pending item and decrypts locally
+    const pending = await dropboxShim.pullPending(spaceKey.did);
+    expect(pending).toHaveLength(1);
+    const decrypted = await client.openDropBox(pending[0]!.envelope);
+    const appointments = new AppointmentsApp(client);
+    const ingested = await appointments.ingestDropBoxPayload(decrypted);
+    expect(ingested.kind).toBe('appointment');
+
+    // Unauthorized random signer cannot ACK-delete
+    const intruder = generateEd25519KeyPair();
+    const intruderShim = new HttpDropBoxShim({ httpClient, ackSigner: intruder });
+    await expect(intruderShim.acknowledge(spaceKey.did, pending[0]!.id)).rejects.toMatchObject({
+      status: 403,
+      code: 'UNAUTHORIZED_ACK_SIGNER',
+    });
+
+    // Authorized steward ACK deletes buffer row
+    await dropboxShim.acknowledge(spaceKey.did, pending[0]!.id);
+    expect(await dropboxShim.pullPending(spaceKey.did)).toEqual([]);
+  });
+
+  it('supports custodial magic-link onboarding, client-side PIN recovery wrap, and self-custody revocation', async () => {
+    const { baseUrl, mailer } = await startTestServer();
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const custodial = new CustodialIdentityShim({ httpClient });
+
+    // 1. Magic-link onboarding
+    await custodial.requestMagicLink('owner@clinic.example');
+    expect(mailer.sent).toHaveLength(1);
+    const firstToken = mailer.sent[0]!.magicToken;
+
+    const unlocked1 = await custodial.unlock({
+      email: 'owner@clinic.example',
+      magicToken: firstToken,
+    });
+    const originalMnemonic = await custodial.exportMnemonic();
+
+    // Magic token is strictly single-use
+    await expect(
+      custodial.unlock({ email: 'owner@clinic.example', magicToken: firstToken }),
+    ).rejects.toBeInstanceOf(ShimHttpError);
+
+    // 2. Upgrade recovery vault to client-side PIN wrapping
+    await custodial.enablePinProtection('918273');
+    await custodial.lock();
+
+    // Recover in a fresh incognito session
+    const freshClient = new ShimHttpClient({ baseUrl });
+    const freshCustodial = new CustodialIdentityShim({ httpClient: freshClient });
+    await freshCustodial.requestMagicLink('owner@clinic.example');
+    const secondToken = mailer.sent[1]!.magicToken;
+
+    // Missing PIN fails
+    await expect(
+      freshCustodial.unlock({ email: 'owner@clinic.example', magicToken: secondToken }),
+    ).rejects.toThrow(/PIN-protected/);
+
+    // Request another token and unlock with correct PIN
+    await freshCustodial.requestMagicLink('owner@clinic.example');
+    const thirdToken = mailer.sent[2]!.magicToken;
+    const unlocked2 = await freshCustodial.unlock({
+      email: 'owner@clinic.example',
+      magicToken: thirdToken,
+      pin: '918273',
+    });
+    expect(unlocked2.deviceDid).toBe(unlocked1.deviceDid);
+    expect(await freshCustodial.exportMnemonic()).toBe(originalMnemonic);
+
+    // 3. Revoke custody after upgrading to self-custody
+    const revoked = await freshCustodial.revokeCustody();
+    expect(revoked.revoked).toBe(true);
+    expect(mailer.sent).toHaveLength(3);
+  });
+
+  it('brokers image uploads through Sharp (EXIF strip + WebP re-encode), rejects fake images, enforces S3 quota, and reclaims quota on delete', async () => {
+    const { baseUrl, objectStorage } = await startTestServer({ defaultFreeS3Bytes: 50_000 });
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    await identity.unlock();
+
+    const { spaceKey } = await createSampleSpace();
+    const relay = new WebSocketRelaySyncShim({ httpClient });
+    await relay.registerSpace({ spaceDid: spaceKey.did });
+
+    const mediaShim = new HttpMediaShim({ httpClient });
+
+    // Generate a genuine PNG image with EXIF metadata
+    const pngWithExif = await sharp({
+      create: {
+        width: 120,
+        height: 80,
+        channels: 3,
+        background: { r: 37, g: 99, b: 235 },
+      },
+    })
+      .withMetadata({ exif: { IFD0: { Artist: 'ShouldBeStripped' } } })
+      .png()
+      .toBuffer();
+
+    const uploaded = await mediaShim.uploadAsset(
+      spaceKey.did,
+      new Uint8Array(pngWithExif),
+      'image/png',
+    );
+    expect(uploaded.contentType).toBe('image/webp');
+    expect(uploaded.publicUrl).toMatch(/\.webp$/);
+    expect(uploaded.s3UsedBytes).toBe(uploaded.sizeBytes);
+    expect(objectStorage.objects.size).toBe(1);
+
+    // Verify stored WebP bytes contain NO EXIF metadata
+    const storedObj = [...objectStorage.objects.values()][0]!;
+    const storedMeta = await sharp(Buffer.from(storedObj.bytes)).metadata();
+    expect(storedMeta.format).toBe('webp');
+    expect(storedMeta.exif).toBeUndefined();
+
+    // Fake HTML/script disguised as image/png must be rejected and never stored
+    const fakePayload = new TextEncoder().encode('<script>alert("xss")</script>');
+    await expect(
+      mediaShim.uploadAsset(spaceKey.did, fakePayload, 'image/png'),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_MEDIA' });
+    expect(objectStorage.objects.size).toBe(1);
+
+    // Delete asset and confirm S3 quota drops back to 0
+    await mediaShim.deleteAsset(spaceKey.did, uploaded.publicUrl);
+    expect(objectStorage.objects.size).toBe(0);
+    const quotaAfterDelete = await relay.getQuotaStatus();
+    expect(quotaAfterDelete.s3UsedBytes).toBe(0);
+  });
+});

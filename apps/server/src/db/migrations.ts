@@ -1,0 +1,174 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+import { withTransaction } from './sqlite.js';
+
+interface Migration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+const CONTROL_PLANE_MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: '001_initial_control_plane',
+    sql: `
+      CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY,
+        auth_did TEXT NOT NULL UNIQUE,
+        email TEXT UNIQUE,
+        plan_tier TEXT NOT NULL DEFAULT 'free' CHECK (plan_tier IN ('free', 'starter', 'pro')),
+        nvme_limit_bytes INTEGER NOT NULL,
+        s3_limit_bytes INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS spaces (
+        space_did TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        subdomain TEXT UNIQUE,
+        custom_domain TEXT UNIQUE,
+        nvme_used_bytes INTEGER NOT NULL DEFAULT 0,
+        s3_used_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'takedown')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_spaces_account_id ON spaces(account_id);
+
+      CREATE TABLE IF NOT EXISTS auth_challenges (
+        nonce TEXT PRIMARY KEY,
+        auth_did TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires_at ON auth_challenges(expires_at);
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        auth_did TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (mode IN ('sovereign', 'custodial')),
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_account_id ON sessions(account_id);
+      CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+      CREATE TABLE IF NOT EXISTS custodial_vaults (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        custodial_did TEXT NOT NULL,
+        envelope_key_id TEXT NOT NULL,
+        wrapped_dek TEXT NOT NULL,
+        vault_iv TEXT NOT NULL,
+        vault_ciphertext TEXT NOT NULL,
+        pin_wrapped_vault_json TEXT,
+        magic_token_hash TEXT,
+        magic_token_expires_at TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inbox_buffer (
+        id TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        envelope_json TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        received_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_inbox_buffer_space_did ON inbox_buffer(space_did, received_at);
+      CREATE INDEX IF NOT EXISTS idx_inbox_buffer_expires_at ON inbox_buffer(expires_at);
+
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(space_did, endpoint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_push_subscriptions_space_did ON push_subscriptions(space_did);
+
+      CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        s3_key TEXT NOT NULL UNIQUE,
+        public_url TEXT NOT NULL UNIQUE,
+        content_type TEXT NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'encrypted-blob')),
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_media_assets_space_did ON media_assets(space_did);
+
+      CREATE TABLE IF NOT EXISTS media_upload_grants (
+        grant_id TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        asset_id TEXT NOT NULL,
+        s3_key TEXT NOT NULL,
+        public_url TEXT NOT NULL,
+        expected_content_type TEXT NOT NULL,
+        max_bytes INTEGER NOT NULL,
+        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'encrypted-blob')),
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_media_grants_expires_at ON media_upload_grants(expires_at);
+
+      CREATE TABLE IF NOT EXISTS blocklist (
+        kind TEXT NOT NULL CHECK (kind IN ('space_did', 'subdomain', 'account_id', 'ip')),
+        value TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (kind, value)
+      );
+
+      CREATE TABLE IF NOT EXISTS admin_audit_log (
+        id TEXT PRIMARY KEY,
+        actor TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
+];
+
+export function runControlPlaneMigrations(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const appliedStmt = db.prepare('SELECT version FROM schema_migrations');
+  const applied = new Set(
+    (appliedStmt.all() as Array<{ version: number }>).map((row) => row.version),
+  );
+
+  const insertMigration = db.prepare(
+    'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+  );
+
+  for (const migration of CONTROL_PLANE_MIGRATIONS) {
+    if (applied.has(migration.version)) {
+      continue;
+    }
+    withTransaction(db, () => {
+      db.exec(migration.sql);
+      insertMigration.run(migration.version, migration.name, new Date().toISOString());
+    });
+  }
+}

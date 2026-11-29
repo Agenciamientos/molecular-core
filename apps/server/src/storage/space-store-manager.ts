@@ -1,0 +1,412 @@
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+
+import { EntryDriverKvStore } from '@earthstar/willow';
+import { createMolecularWillowSchemes, WillowSpaceStore } from '@molecular/core';
+import {
+  bytesToUtf8,
+  type ControlEvent,
+  ControlEventSchema,
+  fromBase64Url,
+  type MaterializedSpaceState,
+  replayControlLog,
+} from '@molecular/protocol';
+
+import type { ControlPlaneDb } from '../db/control-plane.js';
+import { openSqliteDatabase } from '../db/sqlite.js';
+import { DiskPayloadDriver, sweepUnreferencedPayloadsFromArchive } from './disk-payload-driver.js';
+import { initWillowKvSchema, SqliteKvDriver } from './sqlite-kv-driver.js';
+
+interface ManagedSpaceHandle {
+  store: WillowSpaceStore;
+  kvDriver: SqliteKvDriver;
+  payloadDriver: DiskPayloadDriver;
+}
+
+interface ArchiveRecordPreview {
+  path: string;
+  subspaceDid: string;
+  timestamp: string;
+  payloadBase64: string;
+  authTokenBase64: string;
+}
+
+interface ArchivePreview {
+  version: number;
+  spaceDid: string;
+  records: ArchiveRecordPreview[];
+}
+
+export type IngestArchiveResult =
+  | {
+      ok: true;
+      nvmeUsedBytes: number;
+      nvmeLimitBytes: number;
+      spaceNvmeBytes: number;
+    }
+  | {
+      ok: false;
+      code: 'QUOTA_EXCEEDED' | 'INVALID_ARCHIVE' | 'UNAUTHORIZED_WRITER' | 'SPACE_NOT_FOUND';
+      message: string;
+      nvmeUsedBytes?: number;
+      nvmeLimitBytes?: number;
+      requiredBytes?: number;
+    };
+
+const CONTROL_PREFIX = '/_meta/control/';
+
+/**
+ * Manages blind-seeded WillowSpaceStore instances backed by node:sqlite + NVMe payload files.
+ * Holds ZERO private decryption or signing keys; enforces Control Log writer authorization
+ * and per-account NVMe byte quotas.
+ */
+export class SpaceStoreManager {
+  private readonly willowDb: DatabaseSync;
+  private readonly payloadsDir: string;
+  private readonly controlDb: ControlPlaneDb;
+  private readonly handles = new Map<string, ManagedSpaceHandle>();
+  private readonly schemes = createMolecularWillowSchemes();
+
+  constructor(options: {
+    willowDbPath: string;
+    dataDir: string;
+    controlDb: ControlPlaneDb;
+  }) {
+    this.willowDb = openSqliteDatabase(options.willowDbPath);
+    initWillowKvSchema(this.willowDb);
+    this.payloadsDir = path.join(options.dataDir, 'payloads');
+    this.controlDb = options.controlDb;
+  }
+
+  public getHandle(spaceDid: string): ManagedSpaceHandle {
+    let handle = this.handles.get(spaceDid);
+    if (handle) {
+      return handle;
+    }
+
+    const kvDriver = new SqliteKvDriver(this.willowDb, spaceDid);
+    const payloadDriver = new DiskPayloadDriver(this.payloadsDir, spaceDid, this.schemes.payload);
+    const entryDriver = new EntryDriverKvStore({
+      kvDriver,
+      namespaceScheme: this.schemes.namespace,
+      subspaceScheme: this.schemes.subspace,
+      pathScheme: this.schemes.path,
+      payloadScheme: this.schemes.payload,
+      fingerprintScheme: this.schemes.fingerprint,
+      getPayloadLength: (digest) => payloadDriver.length(digest),
+    });
+
+    const store = new WillowSpaceStore({
+      spaceDid,
+      entryDriver,
+      payloadDriver,
+    });
+
+    handle = { store, kvDriver, payloadDriver };
+    this.handles.set(spaceDid, handle);
+    return handle;
+  }
+
+  public async exportSpaceArchive(spaceDid: string): Promise<Uint8Array> {
+    const { store } = this.getHandle(spaceDid);
+    return store.exportArchive();
+  }
+
+  public async getPublicEntry(spaceDid: string, entryPath: string) {
+    const { store } = this.getHandle(spaceDid);
+    return store.get(entryPath);
+  }
+
+  public async loadMaterializedControlState(spaceDid: string): Promise<MaterializedSpaceState | null> {
+    const { store } = this.getHandle(spaceDid);
+    const entries = await store.list({ prefix: '/_meta/control' });
+    if (entries.length === 0) {
+      return null;
+    }
+    const events: ControlEvent[] = entries.map((e) =>
+      ControlEventSchema.parse(JSON.parse(bytesToUtf8(e.bytes))),
+    );
+    return replayControlLog(events);
+  }
+
+  public async isAuthorizedSpaceMember(spaceDid: string, actorDid: string): Promise<boolean> {
+    const state = await this.loadMaterializedControlState(spaceDid);
+    if (!state) {
+      // Allow spaceDid itself before genesis is synced
+      return actorDid === spaceDid;
+    }
+    return state.members.has(actorDid) && !state.revokedDids.has(actorDid);
+  }
+
+  public async measureSpacePhysicalBytes(spaceDid: string): Promise<number> {
+    const { payloadDriver, store } = this.getHandle(spaceDid);
+    const diskPayloadBytes = await payloadDriver.computeDiskBytes();
+    const metrics = await store.getStorageMetrics();
+    // Use real on-disk payload bytes plus lightweight entry metadata estimate
+    const metadataOverhead = Math.max(0, metrics.physicalBytes - metrics.logicalBytes);
+    return diskPayloadBytes + metadataOverhead;
+  }
+
+  /**
+   * Verifies Control Log authorization and per-account NVMe quota BEFORE committing an incoming
+   * Willow archive into the blind seeder. Always permits pure delete/prune archives even when
+   * an account is at or over 100% quota so users can reclaim disk space.
+   */
+  public async ingestArchiveWithQuota(
+    spaceDid: string,
+    accountId: string,
+    archiveBytes: Uint8Array,
+  ): Promise<IngestArchiveResult> {
+    const spaceRow = this.controlDb.findSpaceByDid(spaceDid);
+    if (!spaceRow || spaceRow.account_id !== accountId || spaceRow.status !== 'active') {
+      return {
+        ok: false,
+        code: 'SPACE_NOT_FOUND',
+        message: 'Space is not registered to this account or is inactive.',
+      };
+    }
+
+    const quota = this.controlDb.getAccountQuota(accountId);
+    if (!quota) {
+      return {
+        ok: false,
+        code: 'SPACE_NOT_FOUND',
+        message: 'Account not found.',
+      };
+    }
+
+    let preview: ArchivePreview;
+    try {
+      preview = JSON.parse(bytesToUtf8(archiveBytes)) as ArchivePreview;
+      if (
+        preview.version !== 1 ||
+        preview.spaceDid !== spaceDid ||
+        !Array.isArray(preview.records)
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: 'Archive version, spaceDid, or records array is invalid.',
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        code: 'INVALID_ARCHIVE',
+        message: 'Malformed archive payload.',
+      };
+    }
+
+    const handle = this.getHandle(spaceDid);
+
+    // 1. Validate Control Log consistency & writer authorization
+    const existingControlEntries = await handle.store.list({ prefix: '/_meta/control' });
+    const mergedControlByPath = new Map<string, ControlEvent>();
+    for (const entry of existingControlEntries) {
+      mergedControlByPath.set(
+        entry.path,
+        ControlEventSchema.parse(JSON.parse(bytesToUtf8(entry.bytes))),
+      );
+    }
+
+    const decodedRecords: Array<{ record: ArchiveRecordPreview; payloadBytes: Uint8Array }> = [];
+    for (const record of preview.records) {
+      let payloadBytes: Uint8Array;
+      try {
+        payloadBytes = fromBase64Url(record.payloadBase64);
+      } catch {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Invalid base64url payload for path "${record.path}".`,
+        };
+      }
+      decodedRecords.push({ record, payloadBytes });
+
+      if (record.path.startsWith(CONTROL_PREFIX) && payloadBytes.byteLength > 0) {
+        try {
+          const parsedEvent = ControlEventSchema.parse(JSON.parse(bytesToUtf8(payloadBytes)));
+          mergedControlByPath.set(record.path, parsedEvent);
+        } catch (err) {
+          return {
+            ok: false,
+            code: 'INVALID_ARCHIVE',
+            message: `Invalid control event at "${record.path}": ${err instanceof Error ? err.message : 'parse error'}`,
+          };
+        }
+      }
+    }
+
+    let resultingState: MaterializedSpaceState | null = null;
+    if (mergedControlByPath.size > 0) {
+      const sortedEvents = [...mergedControlByPath.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, ev]) => ev);
+      try {
+        resultingState = await replayControlLog(sortedEvents);
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'UNAUTHORIZED_WRITER',
+          message: `Control log verification failed: ${err instanceof Error ? err.message : 'invalid control log'}`,
+        };
+      }
+
+      if (resultingState.spaceDid !== spaceDid) {
+        return {
+          ok: false,
+          code: 'UNAUTHORIZED_WRITER',
+          message: 'Control log spaceDid does not match target Space.',
+        };
+      }
+
+      for (const { record } of decodedRecords) {
+        if (
+          !resultingState.members.has(record.subspaceDid) ||
+          resultingState.revokedDids.has(record.subspaceDid)
+        ) {
+          return {
+            ok: false,
+            code: 'UNAUTHORIZED_WRITER',
+            message: `Writer ${record.subspaceDid} is not an active authorized member of ${spaceDid}.`,
+          };
+        }
+      }
+    }
+
+    // 2. Estimate byte delta & enforce per-account NVMe quota (never blocking pure deletes/prunes!)
+    const existingEntries = await handle.store.list({ prefix: '/' });
+    const existingByPath = new Map(existingEntries.map((e) => [e.path, e]));
+
+    let addedBytes = 0;
+    let reclaimedEstimate = 0;
+    let hasNonZeroWrite = false;
+    const prunedPrefixes: string[] = [];
+
+    for (const { record, payloadBytes } of decodedRecords) {
+      const existing = existingByPath.get(record.path);
+      if (payloadBytes.byteLength === 0) {
+        prunedPrefixes.push(record.path);
+        continue;
+      }
+
+      const incomingTs = Number(record.timestamp);
+      if (existing && incomingTs <= existing.timestamp) {
+        // Already stored or superseded; no additional bytes
+        continue;
+      }
+
+      hasNonZeroWrite = true;
+      const existingSize = existing ? existing.bytes.byteLength + 160 : 0;
+      const incomingSize = payloadBytes.byteLength + 160;
+      if (incomingSize > existingSize) {
+        addedBytes += incomingSize - existingSize;
+      } else {
+        reclaimedEstimate += existingSize - incomingSize;
+      }
+    }
+
+    const countedReclaimedPaths = new Set<string>();
+    for (const prefix of prunedPrefixes) {
+      for (const [existingPath, entry] of existingByPath.entries()) {
+        if (
+          !countedReclaimedPaths.has(existingPath) &&
+          (prefix === '/' || existingPath === prefix || existingPath.startsWith(`${prefix}/`))
+        ) {
+          countedReclaimedPaths.add(existingPath);
+          reclaimedEstimate += entry.bytes.byteLength + 160;
+        }
+      }
+    }
+
+    const projectedDelta = addedBytes - reclaimedEstimate;
+    const projectedAccountUsage = quota.nvmeUsedBytes + projectedDelta;
+
+    if (hasNonZeroWrite && projectedDelta > 0 && projectedAccountUsage > quota.nvmeLimitBytes) {
+      return {
+        ok: false,
+        code: 'QUOTA_EXCEEDED',
+        message: 'Account NVMe storage quota exceeded. Export & clear old records or upgrade plan.',
+        nvmeUsedBytes: quota.nvmeUsedBytes,
+        nvmeLimitBytes: quota.nvmeLimitBytes,
+        requiredBytes: projectedAccountUsage,
+      };
+    }
+
+    // 3. Ingest into persistent WillowSpaceStore (verifies Ed25519 signatures + SHA-256 digests + prunes)
+    try {
+      await handle.store.importArchive(archiveBytes, 'remote');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'INVALID_ARCHIVE',
+        message: err instanceof Error ? err.message : 'Failed to ingest archive.',
+      };
+    }
+
+    // 4. Sweep unreferenced payloads (preserving both live payload & authToken digests) and update NVMe usage
+    const liveArchive = await handle.store.exportArchive();
+    await sweepUnreferencedPayloadsFromArchive(liveArchive, handle.payloadDriver);
+
+    const spaceNvmeBytes = await this.measureSpacePhysicalBytes(spaceDid);
+    this.controlDb.updateSpaceNvmeBytes(spaceDid, spaceNvmeBytes);
+    const updatedQuota = this.controlDb.getAccountQuota(accountId)!;
+
+    return {
+      ok: true,
+      nvmeUsedBytes: updatedQuota.nvmeUsedBytes,
+      nvmeLimitBytes: updatedQuota.nvmeLimitBytes,
+      spaceNvmeBytes,
+    };
+  }
+
+  /**
+   * Sweeps unreferenced payloads, compacts SQLite pages (`PRAGMA incremental_vacuum`),
+   * and recalculates exact physical NVMe disk usage for a Space.
+   */
+  public async compactSpace(spaceDid: string, accountId: string): Promise<{
+    reclaimedBytes: number;
+    nvmeUsedBytes: number;
+    nvmeLimitBytes: number;
+  }> {
+    const spaceBefore = this.controlDb.findSpaceByDid(spaceDid);
+    const bytesBefore = spaceBefore?.nvme_used_bytes ?? 0;
+
+    const handle = this.getHandle(spaceDid);
+    const liveArchive = await handle.store.exportArchive();
+    await sweepUnreferencedPayloadsFromArchive(liveArchive, handle.payloadDriver);
+
+    try {
+      this.willowDb.exec('PRAGMA incremental_vacuum;');
+    } catch {
+      // Safe no-op on in-memory databases
+    }
+
+    const bytesAfter = await this.measureSpacePhysicalBytes(spaceDid);
+    this.controlDb.updateSpaceNvmeBytes(spaceDid, bytesAfter);
+    const quota = this.controlDb.getAccountQuota(accountId)!;
+
+    return {
+      reclaimedBytes: Math.max(0, bytesBefore - bytesAfter),
+      nvmeUsedBytes: quota.nvmeUsedBytes,
+      nvmeLimitBytes: quota.nvmeLimitBytes,
+    };
+  }
+
+  public async purgeSpaceData(spaceDid: string): Promise<void> {
+    const handle = this.getHandle(spaceDid);
+    await handle.kvDriver.clear();
+    await handle.payloadDriver.purgeAll();
+    await handle.store.close();
+    this.handles.delete(spaceDid);
+    this.controlDb.updateSpaceNvmeBytes(spaceDid, 0);
+  }
+
+  public async close(): Promise<void> {
+    for (const handle of this.handles.values()) {
+      await handle.store.close();
+    }
+    this.handles.clear();
+    this.willowDb.close();
+  }
+}

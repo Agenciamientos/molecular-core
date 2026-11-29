@@ -10,8 +10,8 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build -w @molecular/protocol && npm run build -w @molecular/core && npm run build -w @molecular/app-inbox && npm run build -w @molecular/app-feed && npm run build -w @molecular/app-appointments",
-    "typecheck": "npm run typecheck -w @molecular/protocol && npm run typecheck -w @molecular/core && npm run typecheck -w @molecular/app-inbox && npm run typecheck -w @molecular/app-feed && npm run typecheck -w @molecular/app-appointments",
+    "build": "npm run build -w @molecular/protocol && npm run build -w @molecular/core && npm run build -w @molecular/shims && npm run build -w @molecular/app-inbox && npm run build -w @molecular/app-feed && npm run build -w @molecular/app-appointments && npm run build -w @molecular/server",
+    "typecheck": "npm run typecheck -w @molecular/protocol && npm run typecheck -w @molecular/core && npm run typecheck -w @molecular/shims && npm run typecheck -w @molecular/app-inbox && npm run typecheck -w @molecular/app-feed && npm run typecheck -w @molecular/app-appointments && npm run typecheck -w @molecular/server",
     "test": "vitest run",
     "test:watch": "vitest"
   },
