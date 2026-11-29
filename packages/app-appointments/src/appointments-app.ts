@@ -1,0 +1,261 @@
+import type { SpaceClient } from '@molecular/core';
+import {
+  type DropBoxInnerPayload,
+  type SiteDocument,
+  SiteDocumentSchema,
+} from '@molecular/protocol';
+import { z } from 'zod';
+
+export const BOOKING_REQUEST_SCHEMA_URI =
+  'https://molecular.spec/apps/appointments/booking-request/v1';
+export const CONTACT_MESSAGE_SCHEMA_URI =
+  'https://molecular.spec/apps/contact/message/v1';
+
+export const AppointmentStatusSchema = z.enum(['pending', 'approved', 'declined', 'completed']);
+export type AppointmentStatus = z.infer<typeof AppointmentStatusSchema>;
+
+export const BookingRequestBodySchema = z.object({
+  serviceId: z.string().min(1).max(64),
+  requestedStart: z.string().datetime(),
+  durationMinutes: z.number().int().min(5).max(1440),
+  customerName: z.string().trim().min(1).max(120),
+  contact: z.string().trim().min(1).max(160),
+  notes: z.string().trim().max(1000).optional(),
+});
+export type BookingRequestBody = z.infer<typeof BookingRequestBodySchema>;
+
+export const AppointmentRecordSchema = z.object({
+  id: z.string().min(1),
+  status: AppointmentStatusSchema,
+  serviceId: z.string().min(1),
+  start: z.string().datetime(),
+  durationMinutes: z.number().int().min(5).max(1440),
+  customerName: z.string().min(1),
+  contact: z.string().min(1),
+  notes: z.string().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type AppointmentRecord = z.infer<typeof AppointmentRecordSchema>;
+
+export const ContactMessageBodySchema = z.object({
+  fromName: z.string().trim().min(1).max(120),
+  contact: z.string().trim().min(1).max(160),
+  message: z.string().trim().min(1).max(2000),
+});
+export type ContactMessageBody = z.infer<typeof ContactMessageBodySchema>;
+
+export const ContactMessageRecordSchema = z.object({
+  id: z.string().min(1),
+  fromName: z.string().min(1),
+  contact: z.string().min(1),
+  message: z.string().min(1),
+  read: z.boolean(),
+  createdAt: z.string().datetime(),
+});
+export type ContactMessageRecord = z.infer<typeof ContactMessageRecordSchema>;
+
+export interface ExportAndClearResult {
+  clearedCount: number;
+  exportJson: string;
+  exportCsv: string;
+  logicalBytesBefore: number;
+  logicalBytesAfter: number;
+}
+
+function escapeCsvCell(value: string): string {
+  const escaped = value.replace(/"/g, '""');
+  return `"${escaped}"`;
+}
+
+function appointmentsToCsv(records: AppointmentRecord[]): string {
+  const header = [
+    'id',
+    'status',
+    'serviceId',
+    'start',
+    'durationMinutes',
+    'customerName',
+    'contact',
+    'notes',
+    'createdAt',
+  ].join(',');
+
+  const rows = records.map((r) =>
+    [
+      r.id,
+      r.status,
+      r.serviceId,
+      r.start,
+      String(r.durationMinutes),
+      r.customerName,
+      r.contact,
+      r.notes ?? '',
+      r.createdAt,
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+  );
+
+  return [header, ...rows].join('\n');
+}
+
+function createRecordId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+}
+
+/**
+ * Phase 1 Commercial App: Public Storefront (site.json) + Encrypted Appointments & Contact Inbox.
+ * Consumes @molecular/core purely through SpaceClient with zero server-side business logic.
+ */
+export class AppointmentsApp {
+  private readonly space: SpaceClient;
+
+  constructor(space: SpaceClient) {
+    this.space = space;
+  }
+
+  public async getStorefront(): Promise<SiteDocument | null> {
+    const raw = await this.space.getAppJson<unknown>('storefront', 'site.json', 'public-read');
+    if (!raw) {
+      return null;
+    }
+    return SiteDocumentSchema.parse(raw);
+  }
+
+  public async saveStorefront(site: SiteDocument): Promise<SiteDocument> {
+    const validated = SiteDocumentSchema.parse(site);
+    if (validated.spaceDid !== this.space.spaceDid) {
+      throw new Error('site.json spaceDid must match active Space.');
+    }
+    await this.space.putAppJson('storefront', 'site.json', validated, 'public-read');
+    return validated;
+  }
+
+  public async ingestDropBoxPayload(
+    payload: DropBoxInnerPayload,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<
+    | { kind: 'appointment'; record: AppointmentRecord }
+    | { kind: 'contact'; record: ContactMessageRecord }
+  > {
+    if (payload.appId === 'appointments') {
+      const body = BookingRequestBodySchema.parse(payload.body);
+      const record: AppointmentRecord = AppointmentRecordSchema.parse({
+        id: createRecordId('apt'),
+        status: 'pending',
+        serviceId: body.serviceId,
+        start: body.requestedStart,
+        durationMinutes: body.durationMinutes,
+        customerName: body.customerName,
+        contact: body.contact,
+        ...(body.notes ? { notes: body.notes } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      await this.space.putAppJson('appointments', record.id, record, 'private');
+      return { kind: 'appointment', record };
+    }
+
+    if (payload.appId === 'contact') {
+      const body = ContactMessageBodySchema.parse(payload.body);
+      const record: ContactMessageRecord = ContactMessageRecordSchema.parse({
+        id: createRecordId('msg'),
+        fromName: body.fromName,
+        contact: body.contact,
+        message: body.message,
+        read: false,
+        createdAt: nowIso,
+      });
+      await this.space.putAppJson('contact', record.id, record, 'private');
+      return { kind: 'contact', record };
+    }
+
+    throw new Error(`Unsupported Drop-Box appId for AppointmentsApp: "${payload.appId}".`);
+  }
+
+  public async listAppointments(): Promise<AppointmentRecord[]> {
+    const items = await this.space.listAppJson<unknown>('appointments', 'private');
+    return items
+      .map((item) => AppointmentRecordSchema.parse(item.data))
+      .sort((a, b) => a.start.localeCompare(b.start));
+  }
+
+  public async listMessages(): Promise<ContactMessageRecord[]> {
+    const items = await this.space.listAppJson<unknown>('contact', 'private');
+    return items
+      .map((item) => ContactMessageRecordSchema.parse(item.data))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  public async updateAppointmentStatus(
+    appointmentId: string,
+    status: AppointmentStatus,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<AppointmentRecord> {
+    const existingRaw = await this.space.getAppJson<unknown>('appointments', appointmentId, 'private');
+    if (!existingRaw) {
+      throw new Error(`Appointment "${appointmentId}" not found.`);
+    }
+
+    const updated: AppointmentRecord = AppointmentRecordSchema.parse({
+      ...AppointmentRecordSchema.parse(existingRaw),
+      status,
+      updatedAt: nowIso,
+    });
+
+    await this.space.putAppJson('appointments', appointmentId, updated, 'private');
+    await this.syncPublicBusySlots();
+    return updated;
+  }
+
+  public async syncPublicBusySlots(): Promise<void> {
+    const storefront = await this.getStorefront();
+    if (!storefront) {
+      return;
+    }
+
+    const appointments = await this.listAppointments();
+    const busySlots = appointments
+      .filter((a) => a.status === 'approved')
+      .map((a) => ({
+        start: a.start,
+        durationMinutes: a.durationMinutes,
+      }));
+
+    await this.saveStorefront({
+      ...storefront,
+      busySlots,
+    });
+  }
+
+  public async exportAndClearCompleted(beforeIso?: string): Promise<ExportAndClearResult> {
+    const metricsBefore = await this.space.store.getStorageMetrics();
+    const all = await this.listAppointments();
+
+    const toClear = all.filter((record) => {
+      if (record.status !== 'completed' && record.status !== 'declined') {
+        return false;
+      }
+      if (beforeIso && record.start > beforeIso) {
+        return false;
+      }
+      return true;
+    });
+
+    for (const record of toClear) {
+      await this.space.deleteAppRecord('appointments', record.id);
+    }
+
+    await this.syncPublicBusySlots();
+    const metricsAfter = await this.space.store.getStorageMetrics();
+
+    return {
+      clearedCount: toClear.length,
+      exportJson: JSON.stringify(toClear, null, 2),
+      exportCsv: appointmentsToCsv(toClear),
+      logicalBytesBefore: metricsBefore.logicalBytes,
+      logicalBytesAfter: metricsAfter.logicalBytes,
+    };
+  }
+}
