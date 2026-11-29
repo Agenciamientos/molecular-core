@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 export interface S3Config {
@@ -56,19 +57,32 @@ export const DEFAULT_FREE_NVME_BYTES = 2 * 1024 * 1024; // 2 MB
 export const DEFAULT_FREE_S3_BYTES = 10 * 1024 * 1024; // 10 MB
 export const DEFAULT_MAX_RAW_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MB raw input before WebP re-encode
 
-function parseKek(raw?: string): Uint8Array {
-  if (!raw) {
-    return crypto.randomBytes(32);
-  }
-  const buf = Buffer.from(raw, 'base64url');
+function parseKek(raw: string): Uint8Array {
+  const buf = Buffer.from(raw.trim(), 'base64url');
   if (buf.length === 32) {
     return new Uint8Array(buf);
   }
-  const hexBuf = Buffer.from(raw, 'hex');
+  const hexBuf = Buffer.from(raw.trim(), 'hex');
   if (hexBuf.length === 32) {
     return new Uint8Array(hexBuf);
   }
   throw new Error('MOLECULAR_VAULT_KEK must be a 32-byte base64url or 64-char hex string.');
+}
+
+function loadOrCreateDevKek(dataDir: string): Uint8Array {
+  const keyPath = path.join(dataDir, '.dev-vault-kek');
+  try {
+    const existing = fs.readFileSync(keyPath, 'utf8').trim();
+    return parseKek(existing);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const generated = crypto.randomBytes(32);
+  fs.writeFileSync(keyPath, generated.toString('base64url'), { mode: 0o600 });
+  return new Uint8Array(generated);
 }
 
 export function createServerConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -140,6 +154,18 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
         }
       : undefined;
 
+  const enableDevHelpers = env.MOLECULAR_DEV_MODE === 'true';
+  let vaultKek: Uint8Array;
+  if (env.MOLECULAR_VAULT_KEK) {
+    vaultKek = parseKek(env.MOLECULAR_VAULT_KEK);
+  } else if (enableDevHelpers) {
+    vaultKek = loadOrCreateDevKek(dataDir);
+  } else {
+    throw new Error(
+      'MOLECULAR_VAULT_KEK is required in production (32-byte base64url or hex). Set MOLECULAR_DEV_MODE=true for local development.',
+    );
+  }
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port: env.PORT ? Number.parseInt(env.PORT, 10) : 3000,
@@ -148,10 +174,10 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     publicBaseUrl: env.MOLECULAR_PUBLIC_BASE_URL,
     cdnBaseUrl: env.MOLECULAR_CDN_BASE_URL,
     dataDir,
-    vaultKek: parseKek(env.MOLECULAR_VAULT_KEK),
+    vaultKek,
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',
-    allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || env.MOLECULAR_DEV_MODE === 'true',
-    enableDevHelpers: env.MOLECULAR_DEV_MODE === 'true',
+    allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || enableDevHelpers,
+    enableDevHelpers,
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
     vapid,
     s3,
