@@ -1,0 +1,59 @@
+import { EntryDriverKvStore } from '@earthstar/willow';
+import { KvDriverIndexedDB, PayloadDriverIndexedDb } from '@earthstar/willow/browser';
+import type { Ed25519KeyPair } from '@molecular/protocol';
+
+import {
+  createMolecularWillowSchemes,
+  type MolecularWillowEntry,
+} from './willow/schemes.js';
+import { WillowSpaceStore } from './willow/willow-space-store.js';
+
+export interface CreateBrowserWillowSpaceStoreOptions {
+  spaceDid: string;
+  defaultSigner?: Ed25519KeyPair;
+  dbPrefix?: string;
+  isAuthorizedWriter?: (authorDid: string, entry: MolecularWillowEntry) => boolean | Promise<boolean>;
+}
+
+function safeIdbName(prefix: string, spaceDid: string, suffix: string): string {
+  const sanitized = spaceDid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+  return `${prefix}_${sanitized}_${suffix}`;
+}
+
+/**
+ * Instantiates a browser-persistent WillowSpaceStore backed by IndexedDB
+ * (`KvDriverIndexedDB` + `PayloadDriverIndexedDb`).
+ * Survives tab reloads and offline edits; cleanly recreates from the blind seeder
+ * if mobile Safari evicts IndexedDB after 7 days.
+ */
+export function createBrowserWillowSpaceStore(
+  options: CreateBrowserWillowSpaceStoreOptions,
+): WillowSpaceStore {
+  const prefix = options.dbPrefix ?? 'molecular_willow_v1';
+  const schemes = createMolecularWillowSchemes({
+    isAuthorizedWriter: options.isAuthorizedWriter,
+  });
+
+  const kvDriver = new KvDriverIndexedDB(safeIdbName(prefix, options.spaceDid, 'kv'));
+  const payloadDriver = new PayloadDriverIndexedDb<Uint8Array>(
+    safeIdbName(prefix, options.spaceDid, 'payloads'),
+    schemes.payload,
+  );
+  const entryDriver = new EntryDriverKvStore({
+    kvDriver,
+    namespaceScheme: schemes.namespace,
+    subspaceScheme: schemes.subspace,
+    pathScheme: schemes.path,
+    payloadScheme: schemes.payload,
+    fingerprintScheme: schemes.fingerprint,
+    getPayloadLength: (digest) => payloadDriver.length(digest),
+  });
+
+  return new WillowSpaceStore({
+    spaceDid: options.spaceDid,
+    defaultSigner: options.defaultSigner,
+    entryDriver,
+    payloadDriver,
+    isAuthorizedWriter: options.isAuthorizedWriter,
+  });
+}

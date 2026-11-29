@@ -12,6 +12,7 @@ export {
   type CustodialIdentityShimOptions,
   type CustodialUnlockCredentials,
 } from './identity/custodial-identity-shim.js';
+export { IndexedDbSeedStorage } from './identity/indexeddb-seed-storage.js';
 export { unwrapMnemonicWithPin, wrapMnemonicWithPin } from './identity/pin-vault.js';
 export {
   MemorySeedStorage,
@@ -20,6 +21,18 @@ export {
   type SovereignIdentityShimOptions,
   type SovereignUnlockCredentials,
 } from './identity/sovereign-identity-shim.js';
+
+// Framework-agnostic sync & Web Push runtime helpers
+export {
+  SyncController,
+  type SyncControllerOptions,
+  type SyncControllerSnapshot,
+  type SyncLifecycleState,
+} from './runtime/sync-controller.js';
+export {
+  registerBrowserWebPush,
+  type WebPushRegistrationResult,
+} from './runtime/web-push.js';
 
 // WebSocket blind-seeding relay shim
 export {
