@@ -1,0 +1,286 @@
+import {
+  DropBoxEnvelopeSchema,
+  isValidEd25519DidKey,
+  utf8ToBytes,
+} from '@molecular/protocol';
+import { z } from 'zod';
+
+const DidKeySchema = z.string().refine(isValidEd25519DidKey, {
+  message: 'Invalid Ed25519 did:key.',
+});
+
+export const PlanTierSchema = z.enum(['free', 'starter', 'pro']);
+
+export const SubdomainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$/, {
+    message: 'Subdomain must be 3-63 lowercase alphanumeric characters or hyphens.',
+  });
+
+export const CustomDomainSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/, {
+    message: 'Invalid custom domain format.',
+  });
+
+// --- Canonical Domain-Separated Signing Payloads ---
+
+export function buildAuthChallengeMessage(nonce: string, origin: string): Uint8Array {
+  return utf8ToBytes(`molecular/auth-challenge/v1:${nonce}:${origin}`);
+}
+
+export function buildDropBoxAckMessage(spaceDid: string, itemId: string): Uint8Array {
+  return utf8ToBytes(`molecular/dropbox-ack/v1:${spaceDid}:${itemId}`);
+}
+
+// --- Sovereign Auth Wire Schemas ---
+
+export const AuthChallengeRequestSchema = z.object({
+  authDid: DidKeySchema,
+});
+
+export const AuthChallengeResponseSchema = z.object({
+  nonce: z.string().min(16).max(128),
+  origin: z.string().min(1),
+  expiresAt: z.string().datetime(),
+});
+
+export const AuthVerifyRequestSchema = z.object({
+  authDid: DidKeySchema,
+  nonce: z.string().min(16).max(128),
+  signature: z.string().min(1),
+});
+
+export const AuthVerifyResponseSchema = z.object({
+  token: z.string().min(1),
+  accountId: z.string().min(1),
+  authDid: DidKeySchema,
+  mode: z.enum(['sovereign', 'custodial']),
+  expiresAt: z.string().datetime(),
+});
+
+// --- Custodial / Recovery Vault Wire Schemas ---
+
+export const CustodyMagicLinkRequestSchema = z.object({
+  email: z.string().trim().toLowerCase().email().max(254),
+});
+
+export const CustodyMagicLinkResponseSchema = z.object({
+  sent: z.literal(true),
+  expiresAt: z.string().datetime(),
+});
+
+export const CustodyVerifyRequestSchema = z.object({
+  email: z.string().trim().toLowerCase().email().max(254),
+  magicToken: z.string().min(16).max(256),
+});
+
+export const PinWrappedVaultSchema = z.object({
+  kdf: z.literal('PBKDF2-SHA256'),
+  iterations: z.number().int().min(100_000).max(2_000_000),
+  salt: z.string().min(1),
+  iv: z.string().min(1),
+  ciphertext: z.string().min(1),
+});
+export type PinWrappedVault = z.infer<typeof PinWrappedVaultSchema>;
+
+export const CustodyVerifyResponseSchema = z.object({
+  token: z.string().min(1),
+  accountId: z.string().min(1),
+  authDid: DidKeySchema,
+  custodialDid: DidKeySchema,
+  expiresAt: z.string().datetime(),
+  /** Present when server holds KEK-envelope-encrypted mnemonic directly. */
+  mnemonic: z.string().min(1).optional(),
+  /** Present when user enabled an additional client-side PIN/passphrase wrap. */
+  pinWrappedVault: PinWrappedVaultSchema.optional(),
+});
+
+export const CustodySaveVaultRequestSchema = z
+  .object({
+    mnemonic: z.string().min(1).optional(),
+    pinWrappedVault: PinWrappedVaultSchema.optional(),
+  })
+  .refine((v) => Boolean(v.mnemonic || v.pinWrappedVault), {
+    message: 'Either mnemonic or pinWrappedVault must be provided.',
+  });
+
+// --- Account, Spaces & Quota Wire Schemas ---
+
+export const QuotaStatusSchema = z.object({
+  planTier: PlanTierSchema,
+  nvmeUsedBytes: z.number().int().nonnegative(),
+  nvmeLimitBytes: z.number().int().positive(),
+  s3UsedBytes: z.number().int().nonnegative(),
+  s3LimitBytes: z.number().int().positive(),
+});
+
+export const RegisterSpaceRequestSchema = z.object({
+  spaceDid: DidKeySchema,
+  subdomain: SubdomainSchema.optional(),
+});
+
+export const SpaceInfoSchema = z.object({
+  spaceDid: DidKeySchema,
+  accountId: z.string().min(1),
+  subdomain: z.string().nullable(),
+  customDomain: z.string().nullable(),
+  nvmeUsedBytes: z.number().int().nonnegative(),
+  s3UsedBytes: z.number().int().nonnegative(),
+  status: z.enum(['active', 'takedown']),
+  createdAt: z.string().datetime(),
+});
+
+export const PruneRequestSchema = z.object({
+  prefix: z.string().startsWith('/').optional(),
+});
+
+export const PruneResponseSchema = z.object({
+  reclaimedBytes: z.number().int().nonnegative(),
+  nvmeUsedBytes: z.number().int().nonnegative(),
+  nvmeLimitBytes: z.number().int().positive(),
+});
+
+// --- Drop-Box & Web Push Wire Schemas ---
+
+export const BotChallengePayloadSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('turnstile'),
+    token: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal('pow'),
+    challenge: z.string().min(8).max(128),
+    nonce: z.string().min(1).max(64),
+    timestamp: z.number().int().positive(),
+    difficulty: z.number().int().min(1).max(28),
+  }),
+  z.object({
+    kind: z.literal('none'),
+  }),
+]);
+export type BotChallengePayload = z.infer<typeof BotChallengePayloadSchema>;
+
+export const DropBoxSubmitRequestSchema = z.object({
+  envelope: DropBoxEnvelopeSchema,
+  botChallenge: BotChallengePayloadSchema.optional(),
+});
+
+export const DropBoxSubmitResponseSchema = z.object({
+  id: z.string().min(1),
+  receivedAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+});
+
+export const BufferedDropBoxItemSchema = z.object({
+  id: z.string().min(1),
+  envelope: DropBoxEnvelopeSchema,
+  receivedAt: z.string().datetime(),
+});
+
+export const DropBoxPullResponseSchema = z.object({
+  items: z.array(BufferedDropBoxItemSchema),
+});
+
+export const DropBoxAckRequestSchema = z.object({
+  signerDid: DidKeySchema,
+  signature: z.string().min(1),
+});
+
+export const WebPushSubscriptionSchema = z.object({
+  endpoint: z.string().url().refine((u) => u.startsWith('https://'), {
+    message: 'Web Push endpoint must use https://.',
+  }),
+  expirationTime: z.number().nullable().optional(),
+  keys: z.object({
+    p256dh: z.string().min(1),
+    auth: z.string().min(1),
+  }),
+});
+
+export const VapidPublicKeyResponseSchema = z.object({
+  publicKey: z.string().nullable(),
+  enabled: z.boolean(),
+});
+
+// --- Media Upload Broker Wire Schemas ---
+
+export const MediaUploadGrantRequestSchema = z.object({
+  contentType: z.string().min(1).max(128),
+  sizeBytes: z.number().int().positive(),
+  visibility: z.enum(['public', 'encrypted-blob']).default('public'),
+});
+
+export const MediaUploadGrantResponseSchema = z.object({
+  uploadUrl: z.string().url(),
+  publicUrl: z.string().url(),
+  expiresAt: z.string().datetime(),
+});
+
+export const MediaUploadCompleteResponseSchema = z.object({
+  assetId: z.string().min(1),
+  publicUrl: z.string().url(),
+  contentType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  s3UsedBytes: z.number().int().nonnegative(),
+  s3LimitBytes: z.number().int().positive(),
+});
+
+export const MediaDeleteRequestSchema = z.object({
+  publicUrl: z.string().url(),
+});
+
+// --- WebSocket Sync Protocol Frames ---
+
+export const WsClientFrameSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('auth'),
+    token: z.string().min(1),
+    spaceDids: z.array(DidKeySchema).min(1).max(64),
+  }),
+  z.object({
+    type: z.literal('sync_push'),
+    spaceDid: DidKeySchema,
+    archiveBase64: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('sync_pull'),
+    spaceDid: DidKeySchema,
+  }),
+]);
+export type WsClientFrame = z.infer<typeof WsClientFrameSchema>;
+
+export const WsServerFrameSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('auth_ok'),
+    spaceDids: z.array(DidKeySchema),
+  }),
+  z.object({
+    type: z.literal('sync_frame'),
+    spaceDid: DidKeySchema,
+    archiveBase64: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('sync_ack'),
+    spaceDid: DidKeySchema,
+    nvmeUsedBytes: z.number().int().nonnegative(),
+    nvmeLimitBytes: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('quota_exceeded'),
+    spaceDid: DidKeySchema,
+    nvmeUsedBytes: z.number().int().nonnegative(),
+    nvmeLimitBytes: z.number().int().positive(),
+    requiredBytes: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal('error'),
+    code: z.string().min(1),
+    message: z.string().min(1),
+  }),
+]);
+export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;

@@ -1,0 +1,27 @@
+{
+  "name": "@molecular/shims",
+  "version": "0.1.0",
+  "description": "Removable Web 2 helper shim adapters for Molecular (WebSocket blind-seeding relay, custodial/sovereign identity, HPKE Drop-Box HTTP client, and S3 media upload client).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@molecular/protocol": "*",
+    "@noble/curves": "^1.8.1",
+    "zod": "^3.24.2"
+  }
+}

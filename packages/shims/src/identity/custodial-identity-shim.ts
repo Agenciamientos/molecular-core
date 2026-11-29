@@ -1,0 +1,200 @@
+import {
+  deriveRootManifestEncryptionKey,
+  deriveRootManifestSigningKey,
+  type Ed25519KeyPair,
+  type IdentityShim,
+  isValidRootMnemonic,
+  mnemonicToRootSeed,
+  type UnlockedIdentity,
+} from '@molecular/protocol';
+import { ed25519 } from '@noble/curves/ed25519';
+import { z } from 'zod';
+
+import type { ShimHttpClient } from '../http/client.js';
+import {
+  CustodyMagicLinkResponseSchema,
+  CustodyVerifyResponseSchema,
+} from '../wire/schemas.js';
+import { unwrapMnemonicWithPin, wrapMnemonicWithPin } from './pin-vault.js';
+
+export interface CustodialUnlockCredentials {
+  email: string;
+  magicToken: string;
+  /** Required only if the account's recovery vault has an additional client-side PIN wrap. */
+  pin?: string;
+}
+
+export interface CustodialIdentityShimOptions {
+  httpClient: ShimHttpClient;
+}
+
+const RevokeResponseSchema = z.object({
+  revoked: z.literal(true),
+  revokedAt: z.string().datetime(),
+});
+
+const SaveVaultResponseSchema = z.object({
+  saved: z.literal(true),
+  pinProtected: z.boolean(),
+});
+
+/**
+ * Optional, removable Web 2 Custodial / Recovery IdentityShim (ADR-001 & Spec 04 §3.1).
+ * Enables email magic-link onboarding and Safari 7-day eviction recovery while preserving
+ * mnemonic export and clean self-custody revocation.
+ */
+export class CustodialIdentityShim implements IdentityShim {
+  public readonly mode = 'custodial' as const;
+
+  private readonly httpClient: ShimHttpClient;
+  private mnemonic: string | null = null;
+  private rootSeed: Uint8Array | null = null;
+  private signingKey: Ed25519KeyPair | null = null;
+  private custodialDid: string | null = null;
+  private sessionToken: string | null = null;
+  private accountId: string | null = null;
+
+  constructor(options: CustodialIdentityShimOptions) {
+    this.httpClient = options.httpClient;
+  }
+
+  public async isAuthenticated(): Promise<boolean> {
+    return this.sessionToken !== null && this.rootSeed !== null;
+  }
+
+  public getSessionToken(): string | null {
+    return this.sessionToken;
+  }
+
+  public getAccountId(): string | null {
+    return this.accountId;
+  }
+
+  public getCustodialDid(): string | null {
+    return this.custodialDid;
+  }
+
+  public getRootSeed(): Uint8Array {
+    if (!this.rootSeed) {
+      throw new Error('CustodialIdentityShim is locked.');
+    }
+    return this.rootSeed.slice();
+  }
+
+  /**
+   * Requests an email magic link from the helper server.
+   */
+  public async requestMagicLink(email: string): Promise<{ sent: true; expiresAt: string }> {
+    return this.httpClient.requestJson(
+      'POST',
+      '/api/v1/custody/magic-link',
+      CustodyMagicLinkResponseSchema,
+      {
+        body: { email },
+        authenticated: false,
+      },
+    );
+  }
+
+  /**
+   * Verifies a magic link token, establishes an authenticated session, and unlocks
+   * the user's custodial or PIN-wrapped recovery vault.
+   */
+  public async unlock(credentials?: CustodialUnlockCredentials): Promise<UnlockedIdentity> {
+    if (!credentials?.email || !credentials?.magicToken) {
+      throw new Error('Custodial unlock requires { email, magicToken } credentials.');
+    }
+
+    const verified = await this.httpClient.requestJson(
+      'POST',
+      '/api/v1/custody/verify',
+      CustodyVerifyResponseSchema,
+      {
+        body: {
+          email: credentials.email,
+          magicToken: credentials.magicToken,
+        },
+        authenticated: false,
+      },
+    );
+
+    let mnemonic: string;
+    if (verified.pinWrappedVault) {
+      if (!credentials.pin) {
+        throw new Error('Recovery vault is PIN-protected; provide credentials.pin to unlock.');
+      }
+      mnemonic = await unwrapMnemonicWithPin(verified.pinWrappedVault, credentials.pin);
+    } else if (verified.mnemonic) {
+      mnemonic = verified.mnemonic;
+    } else {
+      throw new Error('Server returned neither a custodial mnemonic nor a PIN-wrapped vault.');
+    }
+
+    if (!isValidRootMnemonic(mnemonic)) {
+      throw new Error('Unwrapped recovery vault did not contain a valid BIP-39 mnemonic.');
+    }
+
+    const rootSeed = await mnemonicToRootSeed(mnemonic);
+    const signingKey = await deriveRootManifestSigningKey(rootSeed);
+
+    this.mnemonic = mnemonic;
+    this.rootSeed = rootSeed;
+    this.signingKey = signingKey;
+    this.custodialDid = verified.custodialDid;
+    this.sessionToken = verified.token;
+    this.accountId = verified.accountId;
+    this.httpClient.setToken(verified.token);
+
+    return {
+      deviceDid: signingKey.did,
+      sign: async (payload: Uint8Array) => ed25519.sign(payload, signingKey.privateKey),
+      getRootManifestKey: () => deriveRootManifestEncryptionKey(rootSeed),
+    };
+  }
+
+  /**
+   * Upgrades the recovery vault to client-side PIN/passphrase wrapping so the server
+   * can no longer read the raw mnemonic even with the server KEK.
+   */
+  public async enablePinProtection(pin: string): Promise<{ saved: true; pinProtected: boolean }> {
+    if (!this.mnemonic) {
+      throw new Error('Unlock CustodialIdentityShim before enabling PIN protection.');
+    }
+    const pinWrappedVault = await wrapMnemonicWithPin(this.mnemonic, pin);
+    return this.httpClient.requestJson(
+      'POST',
+      '/api/v1/custody/vault',
+      SaveVaultResponseSchema,
+      {
+        body: { pinWrappedVault },
+      },
+    );
+  }
+
+  /**
+   * Shreds the custodial recovery vault on the helper server after the user has
+   * upgraded their Space(s) to self-custody (revoking custodial_did in /_meta/control).
+   */
+  public async revokeCustody(): Promise<{ revoked: true; revokedAt: string }> {
+    return this.httpClient.requestJson('POST', '/api/v1/custody/revoke', RevokeResponseSchema, {
+      body: {},
+    });
+  }
+
+  public async exportMnemonic(): Promise<string> {
+    if (!this.mnemonic) {
+      throw new Error('CustodialIdentityShim is locked.');
+    }
+    return this.mnemonic;
+  }
+
+  public async lock(): Promise<void> {
+    this.mnemonic = null;
+    this.rootSeed = null;
+    this.signingKey = null;
+    this.custodialDid = null;
+    this.sessionToken = null;
+    this.accountId = null;
+    this.httpClient.setToken(null);
+  }
+}
