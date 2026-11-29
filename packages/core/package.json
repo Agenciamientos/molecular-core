@@ -1,0 +1,29 @@
+{
+  "name": "@molecular/core",
+  "version": "0.1.0",
+  "description": "App-neutral, framework-agnostic local-first client engine for Molecular: WillowSpaceStore and SpaceClient.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earthstar/willow": "npm:@jsr/earthstar__willow@^0.6.1",
+    "@jsr/earthstar__willow-utils": "^2.0.0",
+    "@molecular/protocol": "*",
+    "@noble/curves": "^1.8.1",
+    "zod": "^3.24.2"
+  }
+}
