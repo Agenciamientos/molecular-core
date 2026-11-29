@@ -185,7 +185,16 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).toContain('Clínica Dental Pérez');
     expect(html).toContain('application/ld+json');
     expect(html).toContain('LocalBusiness');
+    expect(html).toContain('/assets/storefront-dropbox.js');
     expect(html).not.toContain('Owner Eyes Only');
+
+    // 1b. Static WebView Drop-Box client script is served cleanly
+    const scriptRes = await fetch(`${baseUrl}/assets/storefront-dropbox.js`, {
+      headers: { 'x-molecular-host': 'clinicaperez.sites.localhost' },
+    });
+    expect(scriptRes.status).toBe(200);
+    expect(scriptRes.headers.get('content-type')).toContain('application/javascript');
+    expect((await scriptRes.text()).length).toBeGreaterThan(1000);
 
     // 2. Two-domain isolation: core API endpoints must NOT be accessible on storefront host
     const isolatedApiRes = await fetch(`${baseUrl}/api/v1/account/quota`, {

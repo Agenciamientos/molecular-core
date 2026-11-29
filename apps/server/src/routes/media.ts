@@ -10,7 +10,10 @@ import { signUploadGrantToken, verifyUploadGrantToken } from '../auth/crypto.js'
 import type { AuthService } from '../auth/service.js';
 import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb } from '../db/control-plane.js';
-import type { ObjectStorageAdapter } from '../media/object-storage.js';
+import {
+  LocalDiskObjectStorageAdapter,
+  type ObjectStorageAdapter,
+} from '../media/object-storage.js';
 import { ALLOWED_PUBLIC_IMAGE_MIME_TYPES, processMediaUpload } from '../media/processor.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
 
@@ -277,4 +280,27 @@ export function registerMediaRoutes(
       });
     },
   );
+
+  if (objectStorage instanceof LocalDiskObjectStorageAdapter) {
+    app.get<{ Params: { '*': string } }>('/media/*', async (req, reply) => {
+      const key = req.params['*'];
+      if (!key) {
+        return reply.code(404).send({ code: 'NOT_FOUND', message: 'Asset not found.' });
+      }
+      try {
+        const bytes = await objectStorage.readObject(key);
+        if (!bytes) {
+          return reply.code(404).send({ code: 'NOT_FOUND', message: 'Asset not found.' });
+        }
+        const contentType = key.endsWith('.webp') ? 'image/webp' : 'application/octet-stream';
+        return reply
+          .code(200)
+          .header('Content-Type', contentType)
+          .header('Cache-Control', 'public, max-age=31536000, immutable')
+          .send(Buffer.from(bytes));
+      } catch {
+        return reply.code(400).send({ code: 'INVALID_KEY', message: 'Invalid media key.' });
+      }
+    });
+  }
 }

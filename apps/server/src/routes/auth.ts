@@ -7,7 +7,7 @@ import {
 } from '@molecular/shims';
 import type { FastifyInstance } from 'fastify';
 
-import type { AuthService } from '../auth/service.js';
+import { type AuthService, type Mailer, MemoryMailer } from '../auth/service.js';
 import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb } from '../db/control-plane.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
@@ -18,9 +18,10 @@ export function registerAuthRoutes(
     config: ServerConfig;
     controlDb: ControlPlaneDb;
     authService: AuthService;
+    mailer?: Mailer;
   },
 ): void {
-  const { config, controlDb, authService } = deps;
+  const { config, controlDb, authService, mailer } = deps;
 
   app.post('/api/v1/auth/challenge', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
@@ -143,4 +144,21 @@ export function registerAuthRoutes(
     const result = authService.revokeCustody(auth.account.id);
     return reply.code(200).send(result);
   });
+
+  if (config.enableDevHelpers && mailer instanceof MemoryMailer) {
+    app.get<{ Querystring: { email?: string } }>('/api/v1/dev/last-magic-link', async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const email = req.query.email?.trim().toLowerCase();
+      const match = [...mailer.sent]
+        .reverse()
+        .find((m) => (!email ? true : m.email === email));
+      if (!match) {
+        return reply.code(404).send({
+          code: 'NO_DEV_MAGIC_LINK',
+          message: 'No magic link has been sent in this dev session.',
+        });
+      }
+      return reply.code(200).send(match);
+    });
+  }
 }

@@ -43,6 +43,8 @@ export interface ServerConfig {
   maxPendingDropBoxPerSpace: number;
   sessionTtlSeconds: number;
   allowDevHostHeader: boolean;
+  /** Enables local development convenience routes (/api/v1/dev/last-magic-link, /preview/:subdomain). Default false. */
+  enableDevHelpers: boolean;
   /** Allow arbitrary binary encrypted-blob uploads (future paid/private app support). */
   allowEncryptedBlobUploads: boolean;
   vapid?: VapidConfig;
@@ -95,6 +97,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     maxPendingDropBoxPerSpace: overrides.maxPendingDropBoxPerSpace ?? 200,
     sessionTtlSeconds: overrides.sessionTtlSeconds ?? 60 * 60 * 24 * 7,
     allowDevHostHeader: overrides.allowDevHostHeader ?? false,
+    enableDevHelpers: overrides.enableDevHelpers ?? false,
     allowEncryptedBlobUploads: overrides.allowEncryptedBlobUploads ?? false,
     vapid: overrides.vapid,
     s3: overrides.s3,
@@ -147,7 +150,8 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     dataDir,
     vaultKek: parseKek(env.MOLECULAR_VAULT_KEK),
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',
-    allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true',
+    allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || env.MOLECULAR_DEV_MODE === 'true',
+    enableDevHelpers: env.MOLECULAR_DEV_MODE === 'true',
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
     vapid,
     s3,

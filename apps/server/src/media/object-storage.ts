@@ -101,6 +101,19 @@ export class LocalDiskObjectStorageAdapter implements ObjectStorageAdapter {
       }
     }
   }
+
+  public async readObject(key: string): Promise<Uint8Array | null> {
+    const target = this.resolveSafePath(key);
+    try {
+      const buf = await fs.readFile(target);
+      return Uint8Array.from(buf);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+  }
 }
 
 /**

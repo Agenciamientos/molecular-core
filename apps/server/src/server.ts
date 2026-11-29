@@ -105,7 +105,7 @@ export async function createMolecularServer(
 
   app.get('/healthz', async () => ({ status: 'ok' }));
 
-  registerAuthRoutes(app, { config, controlDb, authService });
+  registerAuthRoutes(app, { config, controlDb, authService, mailer });
   registerSpaceRoutes(app, { config, controlDb, authService, spaceStoreManager });
   registerSyncWsRoute(app, { config, controlDb, authService, spaceStoreManager });
   registerDropBoxRoutes(app, {
