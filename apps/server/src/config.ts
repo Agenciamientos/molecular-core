@@ -312,14 +312,22 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     : undefined;
 
   const backup = loadBackupConfigFromEnv(env, s3);
+  const port = env.PORT ? Number.parseInt(env.PORT, 10) : 3000;
+  const publicBaseUrl =
+    env.MOLECULAR_PUBLIC_BASE_URL ?? (enableDevHelpers ? `http://127.0.0.1:${port}` : undefined);
+  const cdnBaseUrl =
+    env.MOLECULAR_CDN_BASE_URL ??
+    (enableDevHelpers && !s3 && publicBaseUrl
+      ? `${publicBaseUrl.replace(/\/+$/, '')}/media`
+      : undefined);
 
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
-    port: env.PORT ? Number.parseInt(env.PORT, 10) : 3000,
+    port,
     coreDomain: env.MOLECULAR_CORE_DOMAIN ?? 'app.localhost',
     storefrontDomain: env.MOLECULAR_STOREFRONT_DOMAIN ?? 'sites.localhost',
-    publicBaseUrl: env.MOLECULAR_PUBLIC_BASE_URL,
-    cdnBaseUrl: env.MOLECULAR_CDN_BASE_URL,
+    publicBaseUrl,
+    cdnBaseUrl,
     dataDir,
     vaultKek,
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',

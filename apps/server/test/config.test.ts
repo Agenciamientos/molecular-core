@@ -30,6 +30,8 @@ describe('ServerConfig KEK persistence & production fail-fast', () => {
 
     expect(cfg1.vaultKek.byteLength).toBe(32);
     expect(cfg2.vaultKek).toEqual(cfg1.vaultKek);
+    expect(cfg1.publicBaseUrl).toBe('http://127.0.0.1:3000');
+    expect(cfg1.cdnBaseUrl).toBe('http://127.0.0.1:3000/media');
   });
 
   it('throws in production when MOLECULAR_VAULT_KEK is missing', () => {
