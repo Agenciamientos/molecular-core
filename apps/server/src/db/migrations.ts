@@ -194,6 +194,29 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       WHERE s.status = 'active' AND s.subdomain IS NOT NULL;
     `,
   },
+  {
+    version: 3,
+    name: '003_plan_vouchers',
+    sql: `
+      ALTER TABLE accounts ADD COLUMN plan_expires_at TEXT;
+
+      CREATE TABLE IF NOT EXISTS plan_vouchers (
+        id TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL UNIQUE,
+        code_prefix TEXT NOT NULL,
+        plan_tier TEXT NOT NULL CHECK (plan_tier IN ('starter', 'pro')),
+        duration_days INTEGER NOT NULL CHECK (duration_days > 0),
+        note TEXT,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'redeemed', 'revoked')),
+        redeemed_by_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+        redeemed_at TEXT,
+        expires_at TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_plan_vouchers_status ON plan_vouchers(status, created_at);
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {

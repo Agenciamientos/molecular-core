@@ -399,4 +399,152 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     expect(aliasRedirect.status).toBe(301);
     expect(aliasRedirect.headers.get('location')).toBe('http://mesa-pro.sites.localhost/');
   });
+
+  it('creates, lists, revokes, and atomically redeems single-use plan activation vouchers to unlock vanity subdomain claims', async () => {
+    const clockMs = Date.parse('2026-11-30T12:00:00.000Z');
+    const { server, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
+
+    const runCli = async (args: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runAdminCli(
+        ['--url', adminUrl, '--token', ADMIN_TOKEN, '--actor', 'test-cli', ...args],
+        {
+          stdout: (line) => out.push(line),
+          stderr: (line) => err.push(line),
+        },
+      );
+      return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+    };
+
+    // 1. Admin CLI mints 2 single-use Starter vouchers
+    const createRes = await runCli([
+      'vouchers',
+      'create',
+      '--tier',
+      'starter',
+      '--days',
+      '365',
+      '--count',
+      '2',
+      '--note',
+      'Pilot launch',
+      '--json',
+    ]);
+    expect(createRes.code).toBe(0);
+    const created = JSON.parse(createRes.stdout) as {
+      vouchers: Array<{ id: string; code: string; codePrefix: string; planTier: string }>;
+    };
+    expect(created.vouchers).toHaveLength(2);
+    const [v1, v2] = created.vouchers;
+    expect(v1!.code).toMatch(/^MOL-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    // 2. Listing vouchers never leaks plaintext codes
+    const listRes = await runCli(['vouchers', 'list', '--json']);
+    expect(listRes.code).toBe(0);
+    expect(listRes.stdout).not.toContain(v1!.code);
+    expect(listRes.stdout).toContain(v1!.codePrefix);
+
+    // 3. Revoke voucher #2
+    const revokeRes = await runCli(['vouchers', 'revoke', v2!.id, '--reason', 'Voided']);
+    expect(revokeRes.code).toBe(0);
+
+    // 4. Free user registers "luna" (gets luna-xyz + 30d hold on luna)
+    const user = await createPublishedSpace(baseUrl, 'Luna Bakery');
+    const reg = await user.relay.registerSpace({
+      spaceDid: user.spaceKey.did,
+      subdomain: 'luna',
+    });
+    expect(reg.subdomain).toMatch(/^luna-[a-z]{3}$/);
+    expect(reg.reservedHandle?.handle).toBe('luna');
+
+    // Revoked voucher fails with 400 VOUCHER_INVALID
+    await expect(user.relay.redeemVoucher(v2!.code)).rejects.toMatchObject({
+      status: 400,
+      code: 'VOUCHER_INVALID',
+    } satisfies Partial<ShimHttpError>);
+
+    // 5. Redeem valid voucher #1 (lowercase + stripped hyphens to test normalization)
+    const redeemed = await user.relay.redeemVoucher(v1!.code.toLowerCase().replace(/-/g, ''));
+    expect(redeemed.planTier).toBe('starter');
+    expect(redeemed.quota.planTier).toBe('starter');
+    expect(redeemed.planExpiresAt).toBe(new Date(clockMs + 365 * MS_PER_DAY).toISOString());
+
+    // Double-redemption is rejected
+    await expect(user.relay.redeemVoucher(v1!.code)).rejects.toMatchObject({
+      status: 400,
+      code: 'VOUCHER_INVALID',
+    } satisfies Partial<ShimHttpError>);
+
+    // User can now claim their reserved vanity subdomain immediately!
+    const claimed = await user.relay.claimHandle(user.spaceKey.did, 'luna');
+    expect(claimed.subdomain).toBe('luna');
+    expect(claimed.handleLease?.payload.kind).toBe('vanity_subdomain');
+
+    // 6. Pro account cannot accidentally burn a Starter voucher (409 ALREADY_HIGHER_TIER)
+    const v3Res = await runCli(['vouchers', 'create', '--tier', 'starter', '--json']);
+    const v3 = (JSON.parse(v3Res.stdout) as { vouchers: Array<{ id: string; code: string }> })
+      .vouchers[0]!;
+    server.adminService.updateAccountPlan(user.identity.getAccountId()!, {
+      planTier: 'pro',
+      reason: 'pro-upgrade',
+      actor: 'test',
+    });
+    await expect(user.relay.redeemVoucher(v3.code)).rejects.toMatchObject({
+      status: 409,
+      code: 'ALREADY_HIGHER_TIER',
+    } satisfies Partial<ShimHttpError>);
+    // Confirm v3 remained unconsumed (active)
+    expect(server.controlDb.findPlanVoucherById(v3.id)?.status).toBe('active');
+
+    // 7. Admin HTML Dashboard: login + create & revoke voucher via CSRF-protected HTML forms
+    const loginRes = await fetch(`${adminUrl}/admin/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: adminUrl,
+      },
+      body: new URLSearchParams({ token: ADMIN_TOKEN }).toString(),
+      redirect: 'manual',
+    });
+    expect(loginRes.status).toBe(302);
+    const cookieHeader = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+    expect(cookieHeader).toContain('molecular_admin_sid=');
+
+    const vouchersPageRes = await fetch(`${adminUrl}/admin/vouchers`, {
+      headers: { Cookie: cookieHeader },
+    });
+    expect(vouchersPageRes.status).toBe(200);
+    const vouchersHtml = await vouchersPageRes.text();
+    const csrfMatch = vouchersHtml.match(/name="_csrf" value="([^"]+)"/);
+    expect(csrfMatch?.[1]).toBeTruthy();
+    const csrfToken = csrfMatch![1]!;
+
+    const htmlCreateRes = await fetch(`${adminUrl}/admin/vouchers/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: cookieHeader,
+        Origin: adminUrl,
+      },
+      body: new URLSearchParams({
+        _csrf: csrfToken,
+        planTier: 'pro',
+        durationDays: '90',
+        count: '1',
+        note: 'Admin UI test',
+      }).toString(),
+    });
+    expect(htmlCreateRes.status).toBe(200);
+    const createdHtml = await htmlCreateRes.text();
+    expect(createdHtml).toContain('Newly Generated Activation Codes');
+    const codeMatch = createdHtml.match(/MOL-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/);
+    expect(codeMatch?.[0]).toBeTruthy();
+
+    // Subsequent GET /admin/vouchers no longer shows the plaintext code
+    const reloadHtml = await (
+      await fetch(`${adminUrl}/admin/vouchers`, { headers: { Cookie: cookieHeader } })
+    ).text();
+    expect(reloadHtml).not.toContain(codeMatch![0]);
+  });
 });

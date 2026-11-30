@@ -4,10 +4,12 @@ export {
   type AdminAccountSummary,
   type AdminAuditEntry,
   type AdminBlocklistEntry,
+  type AdminCreatedVoucher,
   AdminError,
   AdminService,
   type AdminSpaceDetail,
   type AdminSpaceSummary,
+  type AdminVoucherSummary,
   type TakedownResult,
 } from './admin/service.js';
 export {

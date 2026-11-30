@@ -8,6 +8,7 @@ import type {
   QuotaStatus,
 } from '@molecular/protocol';
 
+import { PLAN_TIER_PRESETS } from '../config.js';
 import { runControlPlaneMigrations } from './migrations.js';
 import { openSqliteDatabase, vacuumSqliteInto, withTransaction } from './sqlite.js';
 
@@ -19,8 +20,26 @@ export interface AccountRow {
   nvme_limit_bytes: number;
   s3_limit_bytes: number;
   status: 'active' | 'suspended';
+  plan_expires_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type PlanVoucherStatus = 'active' | 'redeemed' | 'revoked';
+
+export interface PlanVoucherRow {
+  id: string;
+  code_hash: string;
+  code_prefix: string;
+  plan_tier: Exclude<PlanTier, 'free'>;
+  duration_days: number;
+  note: string | null;
+  status: PlanVoucherStatus;
+  redeemed_by_account_id: string | null;
+  redeemed_at: string | null;
+  expires_at: string | null;
+  created_by: string;
+  created_at: string;
 }
 
 export interface SpaceRow {
@@ -711,6 +730,186 @@ export class ControlPlaneDb {
         space: this.findSpaceByDid(space.space_did)!,
         previousHandle,
         lease,
+      };
+    });
+  }
+
+  // --- Single-Use Plan Activation Vouchers ---
+
+  public createPlanVoucher(input: {
+    codeHash: string;
+    codePrefix: string;
+    planTier: Exclude<PlanTier, 'free'>;
+    durationDays: number;
+    note?: string | null;
+    expiresAt?: string | null;
+    createdBy: string;
+    nowIso?: string;
+  }): PlanVoucherRow {
+    const id = `vch_${crypto.randomUUID().replace(/-/g, '')}`;
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO plan_vouchers (
+           id, code_hash, code_prefix, plan_tier, duration_days, note, status,
+           redeemed_by_account_id, redeemed_at, expires_at, created_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.codeHash,
+        input.codePrefix,
+        input.planTier,
+        Math.max(1, Math.floor(input.durationDays)),
+        input.note?.trim() || null,
+        input.expiresAt ?? null,
+        input.createdBy,
+        now,
+      );
+    return this.findPlanVoucherById(id)!;
+  }
+
+  public findPlanVoucherById(id: string): PlanVoucherRow | null {
+    const row = this.db.prepare('SELECT * FROM plan_vouchers WHERE id = ?').get(id) as
+      | PlanVoucherRow
+      | undefined;
+    return row ?? null;
+  }
+
+  public listPlanVouchers(
+    options: { status?: PlanVoucherStatus; limit?: number } = {},
+  ): PlanVoucherRow[] {
+    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
+    if (options.status) {
+      return this.db
+        .prepare('SELECT * FROM plan_vouchers WHERE status = ? ORDER BY created_at DESC LIMIT ?')
+        .all(options.status, limit) as unknown as PlanVoucherRow[];
+    }
+    return this.db
+      .prepare('SELECT * FROM plan_vouchers ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as unknown as PlanVoucherRow[];
+  }
+
+  public revokePlanVoucher(id: string): PlanVoucherRow | null {
+    const existing = this.findPlanVoucherById(id);
+    if (!existing) {
+      return null;
+    }
+    if (existing.status !== 'active') {
+      return existing;
+    }
+    this.db
+      .prepare("UPDATE plan_vouchers SET status = 'revoked' WHERE id = ? AND status = 'active'")
+      .run(id);
+    return this.findPlanVoucherById(id);
+  }
+
+  /**
+   * Atomically redeems a single-use activation voucher for an active account.
+   * Prevents double-redemption and avoids downgrading a Pro account with a Starter code.
+   */
+  public redeemPlanVoucher(options: {
+    codeHash: string;
+    accountId: string;
+    nowIso?: string;
+  }): {
+    voucher: PlanVoucherRow;
+    planTier: Exclude<PlanTier, 'free'>;
+    planExpiresAt: string;
+    quota: QuotaStatus;
+  } {
+    const now = options.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(now);
+    const tierRank: Record<PlanTier, number> = { free: 0, starter: 1, pro: 2 };
+
+    return withTransaction(this.db, () => {
+      const account = this.findAccountById(options.accountId);
+      if (!account || account.status !== 'active') {
+        const err = new Error('Active account not found.') as Error & { code?: string };
+        err.code = 'ACCOUNT_NOT_FOUND';
+        throw err;
+      }
+
+      const voucher = this.db
+        .prepare('SELECT * FROM plan_vouchers WHERE code_hash = ?')
+        .get(options.codeHash) as PlanVoucherRow | undefined;
+
+      if (
+        !voucher ||
+        voucher.status !== 'active' ||
+        voucher.redeemed_at !== null ||
+        (voucher.expires_at !== null && voucher.expires_at <= now)
+      ) {
+        const err = new Error('Activation code is invalid, expired, or already used.') as Error & {
+          code?: string;
+        };
+        err.code = 'VOUCHER_INVALID';
+        throw err;
+      }
+
+      if (tierRank[account.plan_tier] > tierRank[voucher.plan_tier]) {
+        const err = new Error(
+          `Your account is already on ${account.plan_tier.toUpperCase()}, which is higher than this ${voucher.plan_tier.toUpperCase()} code.`,
+        ) as Error & { code?: string };
+        err.code = 'ALREADY_HIGHER_TIER';
+        throw err;
+      }
+
+      const consumed = this.db
+        .prepare(
+          `UPDATE plan_vouchers
+           SET status = 'redeemed', redeemed_by_account_id = ?, redeemed_at = ?
+           WHERE id = ? AND status = 'active' AND redeemed_at IS NULL`,
+        )
+        .run(account.id, now, voucher.id);
+
+      if (Number(consumed.changes) !== 1) {
+        const err = new Error('Activation code is invalid, expired, or already used.') as Error & {
+          code?: string;
+        };
+        err.code = 'VOUCHER_INVALID';
+        throw err;
+      }
+
+      const preset = PLAN_TIER_PRESETS[voucher.plan_tier];
+      const nextNvmeLimit = Math.max(Number(account.nvme_limit_bytes), preset.nvmeLimitBytes);
+      const nextS3Limit = Math.max(Number(account.s3_limit_bytes), preset.s3LimitBytes);
+      const baseExpiryMs =
+        account.plan_expires_at && Date.parse(account.plan_expires_at) > nowMs
+          ? Date.parse(account.plan_expires_at)
+          : nowMs;
+      const planExpiresAt = new Date(
+        baseExpiryMs + voucher.duration_days * 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE accounts
+           SET plan_tier = ?, nvme_limit_bytes = ?, s3_limit_bytes = ?, plan_expires_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(voucher.plan_tier, nextNvmeLimit, nextS3Limit, planExpiresAt, now, account.id);
+
+      this.writeAuditLog({
+        actor: `account:${account.id}`,
+        action: 'account.voucher_redeem',
+        targetType: 'account',
+        targetId: account.id,
+        metadata: {
+          voucherId: voucher.id,
+          codePrefix: voucher.code_prefix,
+          previousPlanTier: account.plan_tier,
+          planTier: voucher.plan_tier,
+          durationDays: voucher.duration_days,
+          planExpiresAt,
+        },
+      });
+
+      return {
+        voucher: this.findPlanVoucherById(voucher.id)!,
+        planTier: voucher.plan_tier,
+        planExpiresAt,
+        quota: this.getAccountQuota(account.id)!,
       };
     });
   }

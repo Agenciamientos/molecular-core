@@ -11,6 +11,8 @@ import type { ShimHttpClient } from '../http/client.js';
 import {
   PruneResponseSchema,
   QuotaStatusSchema,
+  type RedeemVoucherResponse,
+  RedeemVoucherResponseSchema,
   type SpaceInfo,
   SpaceInfoSchema,
   SpaceListResponseSchema,
@@ -134,6 +136,17 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       SpaceInfoSchema,
       {
         body: { handle },
+      },
+    );
+  }
+
+  public async redeemVoucher(code: string): Promise<RedeemVoucherResponse> {
+    return this.httpClient.requestJson(
+      'POST',
+      '/api/v1/account/redeem-voucher',
+      RedeemVoucherResponseSchema,
+      {
+        body: { code },
       },
     );
   }

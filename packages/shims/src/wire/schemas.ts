@@ -149,6 +149,17 @@ export const ClaimHandleRequestSchema = z.object({
   handle: SubdomainSchema,
 });
 
+export const RedeemVoucherRequestSchema = z.object({
+  code: z.string().trim().min(6).max(64),
+});
+
+export const RedeemVoucherResponseSchema = z.object({
+  planTier: PlanTierSchema,
+  planExpiresAt: z.string().datetime(),
+  quota: QuotaStatusSchema,
+});
+export type RedeemVoucherResponse = z.infer<typeof RedeemVoucherResponseSchema>;
+
 export const HandleResolutionResponseSchema = z.object({
   handle: z.string().min(1),
   domain: z.string().min(1),

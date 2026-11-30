@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import {
   ClaimHandleRequestSchema,
   PruneRequestSchema,
+  RedeemVoucherRequestSchema,
   RegisterSpaceRequestSchema,
   SubdomainSchema,
 } from '@molecular/shims';
@@ -12,6 +13,7 @@ import type { AuthService } from '../auth/service.js';
 import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
 import { withTransaction } from '../db/sqlite.js';
+import { hashVoucherCode } from '../db/vouchers.js';
 import { type HandleRegistrySigner, RESERVED_SUBDOMAINS } from '../handles/registry-signer.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
@@ -105,6 +107,63 @@ export function registerSpaceRoutes(
     }
     return reply.code(200).send(quota);
   });
+
+  app.post(
+    '/api/v1/account/redeem-voucher',
+    {
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '15 minutes',
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      const parsed = RedeemVoucherRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+
+      const codeHash = hashVoucherCode(parsed.data.code);
+      if (!codeHash) {
+        return reply.code(400).send({
+          code: 'VOUCHER_INVALID',
+          message: 'Activation code is invalid, expired, or already used.',
+        });
+      }
+
+      const nowIso = new Date(nowMs()).toISOString();
+      try {
+        const redeemed = controlDb.redeemPlanVoucher({
+          codeHash,
+          accountId: auth.account.id,
+          nowIso,
+        });
+        return reply.code(200).send({
+          planTier: redeemed.planTier,
+          planExpiresAt: redeemed.planExpiresAt,
+          quota: redeemed.quota,
+        });
+      } catch (err) {
+        const coded = err as Error & { code?: string };
+        if (coded.code === 'VOUCHER_INVALID') {
+          return reply.code(400).send({ code: 'VOUCHER_INVALID', message: coded.message });
+        }
+        if (coded.code === 'ALREADY_HIGHER_TIER') {
+          return reply.code(409).send({ code: 'ALREADY_HIGHER_TIER', message: coded.message });
+        }
+        if (coded.code === 'ACCOUNT_NOT_FOUND') {
+          return reply.code(404).send({ code: 'ACCOUNT_NOT_FOUND', message: coded.message });
+        }
+        throw err;
+      }
+    },
+  );
 
   app.get('/api/v1/spaces', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
