@@ -544,6 +544,12 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(storefrontRes.status).toBe(200);
     const html = await storefrontRes.text();
 
+    expect(html).toContain('color-scheme: light;');
+    expect(html).not.toContain('prefers-color-scheme: dark');
+    expect(html).toContain('id="action-panel"');
+    expect(html).toContain('data-open-tab="booking"');
+    expect(html).toContain('data-open-tab="contact"');
+    expect(html).toContain('data-book-service="svc-cut"');
     expect(html).toContain('Updates &amp; Announcements');
     expect(html).toContain('Open Saturday morning! &lt;script&gt;alert(1)&lt;/script&gt;');
     expect(html).not.toContain('<script>alert(1)</script>');
