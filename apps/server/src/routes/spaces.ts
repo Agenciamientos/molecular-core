@@ -10,7 +10,7 @@ import {
 import type { FastifyInstance } from 'fastify';
 
 import type { AuthService } from '../auth/service.js';
-import type { ServerConfig } from '../config.js';
+import { PLAN_TIER_PRESETS, type ServerConfig } from '../config.js';
 import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
 import { withTransaction } from '../db/sqlite.js';
 import { hashVoucherCode } from '../db/vouchers.js';
@@ -177,7 +177,17 @@ export function registerSpaceRoutes(
     return reply.code(200).send({ spaces });
   });
 
-  app.post('/api/v1/spaces', async (req, reply) => {
+  app.post(
+    '/api/v1/spaces',
+    {
+      config: {
+        rateLimit: {
+          max: 20,
+          timeWindow: '15 minutes',
+        },
+      },
+    },
+    async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
     const auth = requireAuth(req, reply, authService);
     if (!auth) return;
@@ -210,6 +220,17 @@ export function registerSpaceRoutes(
       return reply
         .code(200)
         .send(serializeSpace(existingSpace, controlDb, handleRegistrySigner, nowIso));
+    }
+
+    const maxSpaces = PLAN_TIER_PRESETS[auth.account.plan_tier].maxSpaces;
+    const activeSpacesCount = controlDb
+      .listSpacesByAccount(auth.account.id)
+      .filter((s) => s.status === 'active').length;
+    if (activeSpacesCount >= maxSpaces) {
+      return reply.code(403).send({
+        code: 'SPACE_LIMIT_REACHED',
+        message: `Your ${auth.account.plan_tier} plan allows up to ${maxSpaces} active Spaces.`,
+      });
     }
 
     if (subdomain && (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain))) {

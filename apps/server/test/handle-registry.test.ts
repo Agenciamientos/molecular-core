@@ -57,6 +57,7 @@ async function startClockedServer(getNow: () => number): Promise<{
       allowDevHostHeader: true,
       enableDevHelpers: true,
       handleReservationDays: 30,
+      abuseContactEmail: 'abuse@pubmol.online',
       botChallenge: { mode: 'none', powDifficulty: 1 },
       admin: {
         host: '127.0.0.1',
@@ -183,7 +184,8 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     await alice.store.sync(tAlice);
     await alice.relay.disconnect();
 
-    // 2. Anti-squatting guard: Alice's 2nd free space does NOT reserve a second vanity handle
+    // 2. Anti-squatting guard: Alice's 2nd free space does NOT reserve a second vanity handle,
+    // and Free tier caps active Spaces at 3 (4th fails with 403 SPACE_LIMIT_REACHED)
     const aliceSpace2 = generateEd25519KeyPair();
     const aliceReg2 = await alice.relay.registerSpace({
       spaceDid: aliceSpace2.did,
@@ -191,6 +193,16 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     });
     expect(aliceReg2.subdomain).toMatch(/^oak-[a-z]{3}$/);
     expect(aliceReg2.reservedHandle).toBeNull();
+
+    const aliceSpace3 = generateEd25519KeyPair();
+    await alice.relay.registerSpace({ spaceDid: aliceSpace3.did });
+    const aliceSpace4 = generateEd25519KeyPair();
+    await expect(
+      alice.relay.registerSpace({ spaceDid: aliceSpace4.did }),
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'SPACE_LIMIT_REACHED',
+    } satisfies Partial<ShimHttpError>);
 
     // 3. Public handle resolver & pathed handle-proof endpoint expose signed reservation proof
     const resolveCedar = await fetch(`${baseUrl}/api/v1/handles/cedar`);
@@ -268,12 +280,17 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
       }),
     ).toBe(true);
 
-    // 7. New dedicated subdomain serves site + signed proof; old free handle 301-redirects to new subdomain
+    // 7. New dedicated subdomain serves site + OpenGraph + abuse report link + signed proof; old free handle 301-redirects
     const liveSubdomainRes = await fetch(`${baseUrl}/`, {
       headers: { 'x-molecular-host': 'cedar.sites.localhost' },
     });
     expect(liveSubdomainRes.status).toBe(200);
-    expect(await liveSubdomainRes.text()).toContain('Cedar Studio');
+    const liveHtml = await liveSubdomainRes.text();
+    expect(liveHtml).toContain('Cedar Studio');
+    expect(liveHtml).toContain('property="og:title" content="Cedar Studio"');
+    expect(liveHtml).toContain('property="og:url" content="http://cedar.sites.localhost/"');
+    expect(liveHtml).toContain('name="twitter:card"');
+    expect(liveHtml).toContain('mailto:abuse@pubmol.online');
 
     const paidProofRes = await fetch(`${baseUrl}/.well-known/handle-proof.json`, {
       headers: { 'x-molecular-host': 'cedar.sites.localhost' },

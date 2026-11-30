@@ -36,6 +36,14 @@ export function registerMediaRoutes(
 
   app.post<{ Params: { spaceDid: string } }>(
     '/api/v1/spaces/:spaceDid/media/upload-grant',
+    {
+      config: {
+        rateLimit: {
+          max: 40,
+          timeWindow: '15 minutes',
+        },
+      },
+    },
     async (req, reply) => {
       if (!assertCoreHost(req, reply, config, controlDb)) return;
       const auth = requireAuth(req, reply, authService);
@@ -143,7 +151,15 @@ export function registerMediaRoutes(
 
     binaryScope.put<{ Params: { token: string } }>(
       '/api/v1/media/upload/:token',
-      { bodyLimit: config.maxRawMediaUploadBytes },
+      {
+        bodyLimit: config.maxRawMediaUploadBytes,
+        config: {
+          rateLimit: {
+            max: 40,
+            timeWindow: '15 minutes',
+          },
+        },
+      },
       async (req, reply) => {
         if (!assertCoreHost(req, reply, config, controlDb)) return;
 

@@ -87,6 +87,8 @@ export interface ServerConfig {
   enableDevHelpers: boolean;
   /** Allow arbitrary binary encrypted-blob uploads (future paid/private app support). */
   allowEncryptedBlobUploads: boolean;
+  /** Optional contact email displayed as a "Report abuse" footer link on public storefronts. */
+  abuseContactEmail?: string;
   vapid?: VapidConfig;
   s3?: S3Config;
   mailer?: MailerConfig;
@@ -107,19 +109,22 @@ export const DEFAULT_HANDLE_RESERVATION_DAYS = 30;
 
 export const PLAN_TIER_PRESETS: Record<
   PlanTier,
-  { nvmeLimitBytes: number; s3LimitBytes: number }
+  { nvmeLimitBytes: number; s3LimitBytes: number; maxSpaces: number }
 > = {
   free: {
     nvmeLimitBytes: DEFAULT_FREE_NVME_BYTES,
     s3LimitBytes: DEFAULT_FREE_S3_BYTES,
+    maxSpaces: 3,
   },
   starter: {
     nvmeLimitBytes: 25 * 1024 * 1024, // 25 MB
     s3LimitBytes: 250 * 1024 * 1024, // 250 MB
+    maxSpaces: 10,
   },
   pro: {
     nvmeLimitBytes: 100 * 1024 * 1024, // 100 MB
     s3LimitBytes: 2 * 1024 * 1024 * 1024, // 2 GB
+    maxSpaces: 50,
   },
 };
 
@@ -197,6 +202,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     allowDevHostHeader: overrides.allowDevHostHeader ?? false,
     enableDevHelpers: overrides.enableDevHelpers ?? false,
     allowEncryptedBlobUploads: overrides.allowEncryptedBlobUploads ?? false,
+    abuseContactEmail: overrides.abuseContactEmail?.trim() || undefined,
     vapid: overrides.vapid,
     s3: overrides.s3,
     mailer: overrides.mailer,
@@ -357,6 +363,10 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
       ? parsedReservationDays
       : DEFAULT_HANDLE_RESERVATION_DAYS;
 
+  const abuseEmailRaw = env.MOLECULAR_ABUSE_EMAIL?.trim();
+  const abuseContactEmail =
+    abuseEmailRaw && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(abuseEmailRaw) ? abuseEmailRaw : undefined;
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port,
@@ -368,6 +378,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     vaultKek,
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',
     handleReservationDays,
+    abuseContactEmail,
     allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || enableDevHelpers,
     enableDevHelpers,
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
