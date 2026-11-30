@@ -503,6 +503,7 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
       profile: {
         name: 'Cedar & Shears Studio',
         tagline: 'Slow cuts by appointment',
+        description: 'Visit our **independent** chair in the neighborhood.',
         locale: 'en',
         timezone: 'America/Mexico_City',
       },
@@ -514,6 +515,24 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
           price: { amount: 35, currency: 'USD' },
         },
       ],
+      gallery: [
+        {
+          id: 'gal-1',
+          url: 'https://cdn.sites.localhost/demo/chair.webp',
+          caption: 'Morning light by the chair',
+        },
+      ],
+      sections: [
+        {
+          id: 'sec-offer-1',
+          kind: 'offer',
+          title: 'First-Visit Welcome Offer',
+          badge: '15% OFF',
+          body: 'Use **FIRST15** for 15% off your first visit.',
+          ctaLabel: 'Claim Offer',
+          ctaTarget: 'booking',
+        },
+      ],
       openingHours: [{ dayOfWeek: ['Tue', 'Wed', 'Thu'], opens: '09:30', closes: '18:30' }],
       busySlots: [],
       contactEnabled: true,
@@ -521,11 +540,13 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     await appointments.saveStorefront(site);
 
     const announcement = await publicFeed.post({
-      text: 'Open Saturday morning! <script>alert(1)</script>',
+      title: 'Saturday Openings',
+      text: 'Open **Saturday** morning! <script>alert(1)</script> [bad](javascript:alert(1))',
       authorLabel: 'Studio Host',
       tags: ['hours', 'promo'],
+      images: [{ url: 'https://cdn.sites.localhost/demo/post1.webp', alt: 'Studio sign' }],
     });
-    await publicFeed.post({
+    const replyPost = await publicFeed.post({
       text: 'Internal reply that should stay off the storefront top-level feed',
       replyToId: announcement.id,
     });
@@ -550,13 +571,55 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).toContain('data-open-tab="booking"');
     expect(html).toContain('data-open-tab="contact"');
     expect(html).toContain('data-book-service="svc-cut"');
+    expect(html).toContain('<strong>independent</strong>');
+    expect(html).toContain('First-Visit Welcome Offer');
+    expect(html).toContain('15% OFF');
+    expect(html).toContain('<strong>FIRST15</strong>');
+    expect(html).toContain('Photo Gallery');
+    expect(html).toContain('Morning light by the chair');
+    expect(html).toContain('id="molecular-lightbox"');
     expect(html).toContain('Updates &amp; Announcements');
-    expect(html).toContain('Open Saturday morning! &lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).toContain('Saturday Openings');
+    expect(html).toContain('https://cdn.sites.localhost/demo/post1.webp');
     expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).not.toContain('javascript:alert(1)');
     expect(html).toContain('#hours');
     expect(html).toContain('#promo');
     expect(html).not.toContain('Internal reply that should stay off the storefront top-level feed');
     expect(html).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
+
+    // Dedicated storefront Blog routes (/posts and /posts/:postId)
+    const blogIndexRes = await fetch(`${baseUrl}/posts`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(blogIndexRes.status).toBe(200);
+    expect(blogIndexRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const blogIndexHtml = await blogIndexRes.text();
+    expect(blogIndexHtml).toContain('Blog &amp; Updates');
+    expect(blogIndexHtml).toContain('Saturday Openings');
+    expect(blogIndexHtml).toContain('<strong>Saturday</strong>');
+    expect(blogIndexHtml).not.toContain('<script>alert(1)</script>');
+
+    const blogPostRes = await fetch(`${baseUrl}/posts/${encodeURIComponent(announcement.id)}`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(blogPostRes.status).toBe(200);
+    expect(blogPostRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const blogPostHtml = await blogPostRes.text();
+    expect(blogPostHtml).toMatch(/<h1[^>]*>Saturday Openings<\/h1>/);
+    expect(blogPostHtml).toContain('<strong>Saturday</strong>');
+    expect(blogPostHtml).toContain('https://cdn.sites.localhost/demo/post1.webp');
+    expect(blogPostHtml).not.toContain('<script>alert(1)</script>');
+
+    // Replies and invalid post IDs must return 404 on /posts/:postId
+    const replyRes = await fetch(`${baseUrl}/posts/${encodeURIComponent(replyPost.id)}`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(replyRes.status).toBe(404);
+    const traversalRes = await fetch(`${baseUrl}/posts/..%2Fstorefront%2Fsite.json`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(traversalRes.status).toBe(404);
 
     // Space-to-Space encrypted mail round-trip via InboxApp.composeEnvelope + PoW + Drop-Box
     const peerSpace = await createSampleSpace();

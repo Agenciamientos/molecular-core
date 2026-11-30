@@ -134,8 +134,12 @@ export {
 } from './storage/sqlite-kv-driver.js';
 export {
   escapeHtml,
+  renderBlogIndexHtml,
+  renderBlogPostHtml,
   renderStorefrontHtml,
   renderStorefrontNotFoundHtml,
   type StorefrontAnnouncement,
   StorefrontAnnouncementSchema,
+  type StorefrontPostImage,
+  StorefrontPostImageSchema,
 } from './storefront/renderer.js';
