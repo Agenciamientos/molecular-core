@@ -1,3 +1,20 @@
+export { createAdminServer, type CreateAdminServerOptions } from './admin/server.js';
+export {
+  type AdminAccountDetail,
+  type AdminAccountSummary,
+  type AdminAuditEntry,
+  type AdminBlocklistEntry,
+  AdminError,
+  AdminService,
+  type AdminSpaceDetail,
+  type AdminSpaceSummary,
+  type TakedownResult,
+} from './admin/service.js';
+export {
+  ADMIN_SESSION_COOKIE_NAME,
+  type AdminSession,
+  AdminSessionStore,
+} from './admin/session.js';
 export {
   envelopeDecrypt,
   envelopeEncrypt,
@@ -14,26 +31,34 @@ export {
   type Mailer,
   MemoryMailer,
 } from './auth/service.js';
+export { type AdminCliRuntimeOptions, runAdminCli } from './cli.js';
 export {
+  type AdminConfig,
   type BotChallengeConfig,
   createServerConfig,
+  DEFAULT_ADMIN_SESSION_TTL_SECONDS,
   DEFAULT_FREE_NVME_BYTES,
   DEFAULT_FREE_S3_BYTES,
   DEFAULT_MAX_RAW_MEDIA_BYTES,
   loadServerConfigFromEnv,
+  MIN_ADMIN_TOKEN_LENGTH,
+  PLAN_TIER_PRESETS,
   type S3Config,
   type ServerConfig,
   type VapidConfig,
 } from './config.js';
 export {
   type AccountRow,
+  type AdminAuditLogRow,
   type BlocklistKind,
+  type BlocklistRow,
   ControlPlaneDb,
   type CustodialVaultRow,
   type InboxBufferRow,
   type MediaAssetRow,
   type MediaUploadGrantRow,
   type PushSubscriptionRow,
+  type ServerStats,
   type SessionRow,
   type SpaceRow,
 } from './db/control-plane.js';
