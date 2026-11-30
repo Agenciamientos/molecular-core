@@ -1,12 +1,15 @@
 import { EntryDriverKvStore } from '@earthstar/willow';
-import { KvDriverIndexedDB, PayloadDriverIndexedDb } from '@earthstar/willow/browser';
+import { PayloadDriverIndexedDb } from '@earthstar/willow/browser';
 import type { Ed25519KeyPair } from '@molecular/protocol';
 
+import { IndexedDbKvDriver } from './willow/indexeddb-kv-driver.js';
 import {
   createMolecularWillowSchemes,
   type MolecularWillowEntry,
 } from './willow/schemes.js';
 import { WillowSpaceStore } from './willow/willow-space-store.js';
+
+export { IndexedDbKvDriver } from './willow/indexeddb-kv-driver.js';
 
 export interface CreateBrowserWillowSpaceStoreOptions {
   spaceDid: string;
@@ -22,19 +25,19 @@ function safeIdbName(prefix: string, spaceDid: string, suffix: string): string {
 
 /**
  * Instantiates a browser-persistent WillowSpaceStore backed by IndexedDB
- * (`KvDriverIndexedDB` + `PayloadDriverIndexedDb`).
+ * (`IndexedDbKvDriver` + `PayloadDriverIndexedDb`).
  * Survives tab reloads and offline edits; cleanly recreates from the blind seeder
  * if mobile Safari evicts IndexedDB after 7 days.
  */
 export function createBrowserWillowSpaceStore(
   options: CreateBrowserWillowSpaceStoreOptions,
 ): WillowSpaceStore {
-  const prefix = options.dbPrefix ?? 'molecular_willow_v1';
+  const prefix = options.dbPrefix ?? 'molecular_willow_v2';
   const schemes = createMolecularWillowSchemes({
     isAuthorizedWriter: options.isAuthorizedWriter,
   });
 
-  const kvDriver = new KvDriverIndexedDB(safeIdbName(prefix, options.spaceDid, 'kv'));
+  const kvDriver = new IndexedDbKvDriver(safeIdbName(prefix, options.spaceDid, 'kv'));
   const payloadDriver = new PayloadDriverIndexedDb<Uint8Array>(
     safeIdbName(prefix, options.spaceDid, 'payloads'),
     schemes.payload,

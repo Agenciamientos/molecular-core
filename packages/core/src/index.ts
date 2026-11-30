@@ -5,6 +5,15 @@ export {
   type SpaceClientOptions,
 } from './space/space-client.js';
 export {
+  compareBytes,
+  decodeKvKey,
+  encodeKvKey,
+  incrementPrefix,
+  type KvSelector,
+  type KvSelectorBounds,
+  resolveKvSelectorBounds,
+} from './willow/kv-key-codec.js';
+export {
   createMolecularWillowSchemes,
   encodeWillowEntryForSigning,
   MOLECULAR_PATH_SCHEME,

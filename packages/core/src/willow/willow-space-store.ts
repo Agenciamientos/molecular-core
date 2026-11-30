@@ -500,28 +500,65 @@ export class WillowSpaceStore implements SpaceStore {
 
   /**
    * Synchronizes signed entries and prefix prunes over a bidirectional SyncTransport.
+   * Rejects promptly on transport errors/disconnects or timeout so callers never hang.
    */
-  public async sync(transport: SyncTransport): Promise<void> {
+  public async sync(
+    transport: SyncTransport,
+    options?: { timeoutMs?: number },
+  ): Promise<void> {
     this.assertOpen();
+    const timeoutMs = options?.timeoutMs ?? 10_000;
     const outgoing = await this.exportArchive();
 
-    let unsubscribe: (() => void) | undefined;
-    let resolved = false;
-    const received = new Promise<Uint8Array>((resolve) => {
-      unsubscribe = transport.onFrame((frame) => {
-        if (resolved) {
-          return;
-        }
-        resolved = true;
-        unsubscribe?.();
+    let unsubFrame: (() => void) | undefined;
+    let unsubError: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      unsubFrame?.();
+      unsubError?.();
+    };
+
+    const received = new Promise<Uint8Array>((resolve, reject) => {
+      const finishResolve = (frame: Uint8Array) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(frame);
-      });
-      if (resolved) {
-        unsubscribe();
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      unsubFrame = transport.onFrame(finishResolve);
+      unsubError = transport.onError?.(finishReject);
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finishReject(new Error(`Sync timed out after ${timeoutMs}ms waiting for remote archive.`));
+        }, timeoutMs);
+      }
+
+      if (settled) {
+        cleanup();
       }
     });
 
-    await transport.send(outgoing);
+    try {
+      await transport.send(outgoing);
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+
     const incoming = await received;
     await this.importArchive(incoming, 'remote');
   }

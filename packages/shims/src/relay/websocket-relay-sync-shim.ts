@@ -55,6 +55,8 @@ export interface WebSocketRelaySyncShimOptions {
   wsUrl?: string;
   webSocketFactory?: WebSocketFactory;
   onQuotaExceeded?: (error: QuotaExceededError) => void;
+  /** Maximum time (ms) to wait for WebSocket open + auth_ok. Default 8000ms. */
+  connectTimeoutMs?: number;
 }
 
 function defaultWsUrl(baseUrl: string): string {
@@ -88,12 +90,14 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   private readonly wsUrl: string;
   private readonly webSocketFactory: WebSocketFactory;
   private readonly onQuotaExceeded?: (error: QuotaExceededError) => void;
+  private readonly connectTimeoutMs: number;
 
   private socket: WebSocketLike | null = null;
   private connectedSpaceDids: string[] = [];
   private readonly frameListenersBySpace = new Map<string, Set<(frame: Uint8Array) => void>>();
   private readonly pendingFramesBySpace = new Map<string, Uint8Array[]>();
   private readonly quotaListeners = new Set<(err: QuotaExceededError) => void>();
+  private readonly errorListeners = new Set<(err: Error) => void>();
 
   constructor(options: WebSocketRelaySyncShimOptions) {
     this.httpClient = options.httpClient;
@@ -101,6 +105,7 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
     this.webSocketFactory =
       options.webSocketFactory ?? ((url) => new globalThis.WebSocket(url) as unknown as WebSocketLike);
     this.onQuotaExceeded = options.onQuotaExceeded;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 8_000;
   }
 
   public async registerSpace(options: {
@@ -133,6 +138,31 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
 
     await new Promise<void>((resolve, reject) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+
+      if (this.connectTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            if (this.socket === ws) {
+              this.socket = null;
+            }
+            try {
+              ws.close(1000, 'connect timeout');
+            } catch {
+              // Ignore close failure
+            }
+            reject(new Error(`WebSocket sync connection timed out after ${this.connectTimeoutMs}ms.`));
+          }
+        }, this.connectTimeoutMs);
+      }
 
       const onOpen = () => {
         const authFrame: WsClientFrame = {
@@ -161,11 +191,13 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
         if (!settled) {
           if (frame.type === 'auth_ok') {
             settled = true;
+            clearTimer();
             resolve();
             return;
           }
           if (frame.type === 'error') {
             settled = true;
+            clearTimer();
             reject(new Error(`Sync auth failed (${frame.code}): ${frame.message}`));
             ws.close();
             return;
@@ -178,17 +210,21 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       const onError = () => {
         if (!settled) {
           settled = true;
+          clearTimer();
           reject(new Error(`WebSocket connection error to ${this.wsUrl}`));
+        } else if (this.socket === ws) {
+          this.emitTransportError(new Error(`WebSocket error on ${this.wsUrl}`));
         }
       };
 
       const onClose = () => {
         if (!settled) {
           settled = true;
+          clearTimer();
           reject(new Error('WebSocket closed before authentication completed.'));
-        }
-        if (this.socket === ws) {
+        } else if (this.socket === ws) {
           this.socket = null;
+          this.emitTransportError(new Error('WebSocket closed during sync.'));
         }
       };
 
@@ -210,6 +246,12 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       throw new Error(`Space "${spaceDid}" is not connected on this RelaySyncShim.`);
     }
     return this.createTransportHandle(spaceDid);
+  }
+
+  private emitTransportError(error: Error): void {
+    for (const listener of [...this.errorListeners]) {
+      listener(error);
+    }
   }
 
   private handleServerFrame(frame: ReturnType<typeof WsServerFrameSchema.parse>): void {
@@ -234,6 +276,12 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       for (const listener of this.quotaListeners) {
         listener(err);
       }
+      this.emitTransportError(err);
+      return;
+    }
+
+    if (frame.type === 'error') {
+      this.emitTransportError(new Error(`Sync error (${frame.code}): ${frame.message}`));
     }
   }
 
@@ -282,6 +330,12 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
           }
         };
       },
+      onError: (listener: (error: Error) => void): (() => void) => {
+        this.errorListeners.add(listener);
+        return () => {
+          this.errorListeners.delete(listener);
+        };
+      },
       close: async (): Promise<void> => {
         await this.disconnect();
       },
@@ -308,6 +362,7 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
     this.connectedSpaceDids = [];
     this.frameListenersBySpace.clear();
     this.pendingFramesBySpace.clear();
+    this.errorListeners.clear();
   }
 
   public async getQuotaStatus(): Promise<QuotaStatus> {

@@ -109,4 +109,44 @@ describe('WillowSpaceStore (ADR-003)', () => {
       /Rejected archive entry/,
     );
   });
+
+  it('rejects sync() promptly on transport error or timeout instead of hanging', async () => {
+    const space = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const store = new WillowSpaceStore({ spaceDid: space.did, defaultSigner: steward });
+
+    let errorCb: ((err: Error) => void) | undefined;
+    const errorTransport = {
+      id: 'err-transport',
+      kind: 'websocket' as const,
+      async send() {
+        queueMicrotask(() => errorCb?.(new Error('Sync error (SPACE_NOT_FOUND): inactive')));
+      },
+      onFrame() {
+        return () => {};
+      },
+      onError(listener: (err: Error) => void) {
+        errorCb = listener;
+        return () => {
+          errorCb = undefined;
+        };
+      },
+      async close() {},
+    };
+
+    await expect(store.sync(errorTransport)).rejects.toThrow(/SPACE_NOT_FOUND/);
+
+    const silentTransport = {
+      id: 'silent-transport',
+      kind: 'websocket' as const,
+      async send() {},
+      onFrame() {
+        return () => {};
+      },
+      async close() {},
+    };
+
+    await expect(store.sync(silentTransport, { timeoutMs: 40 })).rejects.toThrow(/timed out/);
+    await store.close();
+  });
 });
