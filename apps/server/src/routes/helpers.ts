@@ -7,6 +7,7 @@ import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
 
 export type HostContext =
   | { kind: 'core'; hostname: string }
+  | { kind: 'storefront-root'; hostname: string }
   | { kind: 'storefront-subdomain'; hostname: string; subdomain: string }
   | { kind: 'storefront-custom-domain'; hostname: string; space: SpaceRow }
   | { kind: 'unknown'; hostname: string };
@@ -33,6 +34,10 @@ export function resolveHostContext(
   controlDb: ControlPlaneDb,
 ): HostContext {
   const hostname = extractHostname(req, config);
+
+  if (hostname === config.storefrontDomain) {
+    return { kind: 'storefront-root', hostname };
+  }
 
   const storefrontSuffix = `.${config.storefrontDomain}`;
   if (hostname.endsWith(storefrontSuffix)) {

@@ -125,7 +125,7 @@ async function createSampleSpace() {
 
 describe('Single-VPS Helper Server + Client Shims E2E', () => {
   it('authenticates sovereign keys, blind-seeds over WebSocket, renders subdomain site.json with strict isolation, and recovers on a fresh device', async () => {
-    const { baseUrl } = await startTestServer();
+    const { server, baseUrl } = await startTestServer();
     const httpClient = new ShimHttpClient({ baseUrl });
     const identity = new SovereignIdentityShim({ httpClient });
     await identity.unlock();
@@ -164,7 +164,16 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     await appointments.saveStorefront(siteDoc);
     await client.putAppJson('notes', 'private-1', { secret: 'Owner Eyes Only' }, 'private');
 
-    // Register space + claim subdomain
+    // Upgrade account to Starter so it can claim a clean vanity subdomain without the 3-letter free suffix
+    const accounts = server.controlDb.listAccounts();
+    expect(accounts).toHaveLength(1);
+    server.adminService.updateAccountPlan(accounts[0]!.id, {
+      planTier: 'starter',
+      reason: 'test-upgrade',
+      actor: 'test',
+    });
+
+    // Register space + claim clean vanity subdomain
     const relay = new WebSocketRelaySyncShim({ httpClient });
     const registered = await relay.registerSpace({
       spaceDid: spaceKey.did,
@@ -189,6 +198,14 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).toContain('LocalBusiness');
     expect(html).toContain('/assets/storefront-dropbox.js');
     expect(html).not.toContain('Owner Eyes Only');
+
+    // 1a. Paid Starter space pathed URL 301-redirects cleanly to its dedicated subdomain
+    const redirectRes = await fetch(`${baseUrl}/@clinicaperez`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
+      redirect: 'manual',
+    });
+    expect(redirectRes.status).toBe(301);
+    expect(redirectRes.headers.get('location')).toBe('http://clinicaperez.sites.localhost/');
 
     // 1b. Static WebView Drop-Box client script is served cleanly
     const scriptRes = await fetch(`${baseUrl}/assets/storefront-dropbox.js`, {
@@ -481,7 +498,13 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
 
     const { spaceKey, steward, dropboxKey, store, client } = await createSampleSpace();
     const relay = new WebSocketRelaySyncShim({ httpClient });
-    await relay.registerSpace({ spaceDid: spaceKey.did, subdomain: 'cedar-studio' });
+    const registered = await relay.registerSpace({
+      spaceDid: spaceKey.did,
+      subdomain: 'cedar-studio',
+    });
+    // Free tier receives a random 3-letter suffix and pathed access at sites.<domain>/@<handle>
+    expect(registered.subdomain).toMatch(/^cedar-studio-[a-z]{3}$/);
+    const freeHandle = registered.subdomain!;
 
     const appointments = new AppointmentsApp(client);
     const publicFeed = new FeedApp({
@@ -571,8 +594,15 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     await store.sync(transport);
     await relay.disconnect();
 
-    const storefrontRes = await fetch(`${baseUrl}/`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    // Free tier must NOT be served on a dedicated subdomain (paid Starter/Pro only)
+    const blockedSubdomainRes = await fetch(`${baseUrl}/`, {
+      headers: { 'x-molecular-host': `${freeHandle}.sites.localhost` },
+    });
+    expect(blockedSubdomainRes.status).toBe(404);
+
+    // Free tier IS served on pathed storefront host (sites.localhost/@<handle>)
+    const storefrontRes = await fetch(`${baseUrl}/@${freeHandle}`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(storefrontRes.status).toBe(200);
     const html = await storefrontRes.text();
@@ -591,7 +621,7 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).toContain('Morning light by the chair');
     expect(html).toContain('id="molecular-lightbox"');
     expect(html).toContain('class="top-nav"');
-    expect(html).toContain('href="/posts/tag/promo"');
+    expect(html).toContain(`href="/@${freeHandle}/posts/tag/promo"`);
     expect(html).toContain('id="collection-promo"');
     expect(html).toContain('Seasonal Offers');
     expect(html).toContain('<strong>monthly</strong>');
@@ -605,9 +635,9 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).not.toContain('Internal reply that should stay off the storefront top-level feed');
     expect(html).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
 
-    // Dedicated storefront Blog routes (/posts and /posts/:postId)
-    const blogIndexRes = await fetch(`${baseUrl}/posts`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    // Dedicated pathed storefront Blog routes (/@<handle>/posts and /@<handle>/posts/:postId)
+    const blogIndexRes = await fetch(`${baseUrl}/@${freeHandle}/posts`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(blogIndexRes.status).toBe(200);
     expect(blogIndexRes.headers.get('content-security-policy')).toContain("default-src 'none'");
@@ -617,9 +647,12 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(blogIndexHtml).toContain('<strong>Saturday</strong>');
     expect(blogIndexHtml).not.toContain('<script>alert(1)</script>');
 
-    const blogPostRes = await fetch(`${baseUrl}/posts/${encodeURIComponent(announcement.id)}`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
-    });
+    const blogPostRes = await fetch(
+      `${baseUrl}/@${freeHandle}/posts/${encodeURIComponent(announcement.id)}`,
+      {
+        headers: { 'x-molecular-host': 'sites.localhost' },
+      },
+    );
     expect(blogPostRes.status).toBe(200);
     expect(blogPostRes.headers.get('content-security-policy')).toContain("default-src 'none'");
     const blogPostHtml = await blogPostRes.text();
@@ -628,9 +661,9 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(blogPostHtml).toContain('https://cdn.sites.localhost/demo/post1.webp');
     expect(blogPostHtml).not.toContain('<script>alert(1)</script>');
 
-    // Tag-driven Post Collection page (/posts/tag/:tag)
-    const tagCollectionRes = await fetch(`${baseUrl}/posts/tag/promo`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    // Tag-driven Post Collection page (/@<handle>/posts/tag/:tag)
+    const tagCollectionRes = await fetch(`${baseUrl}/@${freeHandle}/posts/tag/promo`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(tagCollectionRes.status).toBe(200);
     expect(tagCollectionRes.headers.get('content-security-policy')).toContain("default-src 'none'");
@@ -640,19 +673,25 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(tagCollectionHtml).toContain('Saturday Openings');
     expect(tagCollectionHtml).toContain('aria-current="page"');
 
-    const invalidTagRes = await fetch(`${baseUrl}/posts/tag/BAD!TAG`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    const invalidTagRes = await fetch(`${baseUrl}/@${freeHandle}/posts/tag/BAD!TAG`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(invalidTagRes.status).toBe(404);
 
-    // Replies and invalid post IDs must return 404 on /posts/:postId
-    const replyRes = await fetch(`${baseUrl}/posts/${encodeURIComponent(replyPost.id)}`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
-    });
+    // Replies and invalid post IDs must return 404
+    const replyRes = await fetch(
+      `${baseUrl}/@${freeHandle}/posts/${encodeURIComponent(replyPost.id)}`,
+      {
+        headers: { 'x-molecular-host': 'sites.localhost' },
+      },
+    );
     expect(replyRes.status).toBe(404);
-    const traversalRes = await fetch(`${baseUrl}/posts/..%2Fstorefront%2Fsite.json`, {
-      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
-    });
+    const traversalRes = await fetch(
+      `${baseUrl}/@${freeHandle}/posts/..%2Fstorefront%2Fsite.json`,
+      {
+        headers: { 'x-molecular-host': 'sites.localhost' },
+      },
+    );
     expect(traversalRes.status).toBe(404);
 
     // Space-to-Space encrypted mail round-trip via InboxApp.composeEnvelope + PoW + Drop-Box

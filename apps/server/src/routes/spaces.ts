@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 import { PruneRequestSchema, RegisterSpaceRequestSchema } from '@molecular/shims';
 import type { FastifyInstance } from 'fastify';
 
@@ -6,6 +8,31 @@ import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
+
+const LOWERCASE_LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+
+function randomThreeLetterSuffix(): string {
+  let out = '';
+  for (let i = 0; i < 3; i++) {
+    out += LOWERCASE_LETTERS[crypto.randomInt(0, LOWERCASE_LETTERS.length)]!;
+  }
+  return out;
+}
+
+function allocateFreeHandle(baseSubdomain: string, controlDb: ControlPlaneDb): string {
+  const trimmedBase = baseSubdomain.slice(0, 40).replace(/-+$/, '') || 'space';
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const candidate = `${trimmedBase}-${randomThreeLetterSuffix()}`;
+    if (
+      !RESERVED_SUBDOMAINS.has(candidate) &&
+      !controlDb.isBlocked('subdomain', candidate) &&
+      !controlDb.findSpaceBySubdomain(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  throw new Error('Unable to allocate a unique free handle; please try another name.');
+}
 
 const RESERVED_SUBDOMAINS = new Set([
   'www',
@@ -89,22 +116,6 @@ export function registerSpaceRoutes(
       });
     }
 
-    if (subdomain) {
-      if (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain)) {
-        return reply.code(409).send({
-          code: 'SUBDOMAIN_UNAVAILABLE',
-          message: `Subdomain "${subdomain}" is reserved or unavailable.`,
-        });
-      }
-      const existingSub = controlDb.findSpaceBySubdomain(subdomain);
-      if (existingSub && existingSub.space_did !== spaceDid) {
-        return reply.code(409).send({
-          code: 'SUBDOMAIN_TAKEN',
-          message: `Subdomain "${subdomain}" is already claimed.`,
-        });
-      }
-    }
-
     const existingSpace = controlDb.findSpaceByDid(spaceDid);
     if (existingSpace) {
       if (existingSpace.account_id !== auth.account.id) {
@@ -116,10 +127,35 @@ export function registerSpaceRoutes(
       return reply.code(200).send(serializeSpace(existingSpace));
     }
 
+    let resolvedSubdomain: string | null = null;
+    if (subdomain) {
+      if (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain)) {
+        return reply.code(409).send({
+          code: 'SUBDOMAIN_UNAVAILABLE',
+          message: `Subdomain "${subdomain}" is reserved or unavailable.`,
+        });
+      }
+
+      if (auth.account.plan_tier === 'free') {
+        // Free accounts receive a random 3-letter suffix and pathed URL (`sites.<domain>/@handle-xyz`);
+        // clean vanity handles & dedicated subdomains require Starter or Pro.
+        resolvedSubdomain = allocateFreeHandle(subdomain, controlDb);
+      } else {
+        const existingSub = controlDb.findSpaceBySubdomain(subdomain);
+        if (existingSub && existingSub.space_did !== spaceDid) {
+          return reply.code(409).send({
+            code: 'SUBDOMAIN_TAKEN',
+            message: `Subdomain "${subdomain}" is already claimed.`,
+          });
+        }
+        resolvedSubdomain = subdomain;
+      }
+    }
+
     const created = controlDb.registerSpace({
       spaceDid,
       accountId: auth.account.id,
-      subdomain: subdomain ?? null,
+      subdomain: resolvedSubdomain,
     });
     return reply.code(201).send(serializeSpace(created));
   });

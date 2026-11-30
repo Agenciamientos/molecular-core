@@ -208,7 +208,8 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     });
     const appointments1 = new AppointmentsApp(client1);
     const relay1 = new WebSocketRelaySyncShim({ httpClient: http1 });
-    await relay1.registerSpace({ spaceDid: spaceKey.did, subdomain: 'restore-cafe' });
+    const reg1 = await relay1.registerSpace({ spaceDid: spaceKey.did, subdomain: 'restore-cafe' });
+    expect(reg1.subdomain).toMatch(/^restore-cafe-[a-z]{3}$/);
 
     const mediaShim1 = new HttpMediaShim({ httpClient: http1 });
     const pngBuf = await sharp({
@@ -377,17 +378,17 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     server2.config.publicBaseUrl = baseUrl2;
     activeServers.push(server2);
 
-    // 7. Verify restored storefront, stats, media file, and Drop-Box booking recovery
-    const storefrontRes = await fetch(`${baseUrl2}/`, {
-      headers: { 'x-molecular-host': 'restore-cafe.sites.localhost' },
+    // 7. Verify restored pathed Free storefront, stats, media file, and Drop-Box booking recovery
+    const storefrontRes = await fetch(`${baseUrl2}/@${reg1.subdomain}`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(storefrontRes.status).toBe(200);
     const html = await storefrontRes.text();
     expect(html).toContain('Restore Cafe');
     expect(html).toContain('Espresso Tasting');
 
-    const siteJsonRes = await fetch(`${baseUrl2}/site.json`, {
-      headers: { 'x-molecular-host': 'restore-cafe.sites.localhost' },
+    const siteJsonRes = await fetch(`${baseUrl2}/@${reg1.subdomain}/site.json`, {
+      headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(siteJsonRes.status).toBe(200);
     const restoredSite = (await siteJsonRes.json()) as SiteDocument;

@@ -133,6 +133,7 @@ export async function createMolecularServer(
       host === config.coreDomain ||
       host === `api.${config.coreDomain}` ||
       host === `sync.${config.coreDomain}` ||
+      host === config.storefrontDomain ||
       host.endsWith(`.${config.storefrontDomain}`)
     ) {
       return true;
