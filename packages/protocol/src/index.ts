@@ -114,6 +114,7 @@ export {
   SafeHttpsUrlSchema,
   type SiteDocument,
   SiteDocumentSchema,
+  STOREFRONT_THEME_IDS,
   type StorefrontGalleryPhoto,
   StorefrontGalleryPhotoSchema,
   type StorefrontNavAnchorTarget,
@@ -127,6 +128,8 @@ export {
   type StorefrontService,
   StorefrontServiceSchema,
   StorefrontTagSlugSchema,
+  type StorefrontThemeId,
+  StorefrontThemeIdSchema,
   toSchemaOrgJsonLd,
 } from './storefront/site-schema.js';
 

@@ -134,6 +134,10 @@ export const StorefrontNavItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type StorefrontNavItem = z.infer<typeof StorefrontNavItemSchema>;
 
+export const STOREFRONT_THEME_IDS = ['classic', 'warm', 'modern', 'dark'] as const;
+export const StorefrontThemeIdSchema = z.enum(STOREFRONT_THEME_IDS);
+export type StorefrontThemeId = z.infer<typeof StorefrontThemeIdSchema>;
+
 export const SiteDocumentSchema = z.object({
   version: z.literal(1),
   spaceDid: DidKeySchema,
@@ -145,6 +149,7 @@ export const SiteDocumentSchema = z.object({
     locale: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).default('en'),
     timezone: z.string().min(1).max(64),
     logoUrl: SafeHttpsUrlSchema.optional(),
+    theme: StorefrontThemeIdSchema.optional(),
   }),
   services: z.array(StorefrontServiceSchema).max(50),
   openingHours: z.array(OpeningHoursSchema).max(14),
