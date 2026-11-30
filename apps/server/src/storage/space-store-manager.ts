@@ -117,6 +117,11 @@ export class SpaceStoreManager {
     return store.get(entryPath);
   }
 
+  public async listPublicEntries(spaceDid: string, prefix: string) {
+    const { store } = this.getHandle(spaceDid);
+    return store.list({ prefix });
+  }
+
   public async loadMaterializedControlState(spaceDid: string): Promise<MaterializedSpaceState | null> {
     const { store } = this.getHandle(spaceDid);
     const entries = await store.list({ prefix: '/_meta/control' });

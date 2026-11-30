@@ -136,4 +136,6 @@ export {
   escapeHtml,
   renderStorefrontHtml,
   renderStorefrontNotFoundHtml,
+  type StorefrontAnnouncement,
+  StorefrontAnnouncementSchema,
 } from './storefront/renderer.js';

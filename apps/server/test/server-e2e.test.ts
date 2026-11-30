@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { AppointmentsApp, BOOKING_REQUEST_SCHEMA_URI } from '@molecular/app-appointments';
+import { DEFAULT_FEED_APP_ID, FeedApp } from '@molecular/app-feed';
+import { InboxApp } from '@molecular/app-inbox';
 import { SpaceClient, WillowSpaceStore } from '@molecular/core';
 import {
   generateEd25519KeyPair,
@@ -469,5 +471,132 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(objectStorage.objects.size).toBe(0);
     const quotaAfterDelete = await relay.getQuotaStatus();
     expect(quotaAfterDelete.s3UsedBytes).toBe(0);
+  });
+
+  it('renders public FeedApp announcements on storefront while isolating private notes, and delivers Space-to-Space InboxApp mail', async () => {
+    const { baseUrl } = await startTestServer({ powDifficulty: 8 });
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    await identity.unlock();
+
+    const { spaceKey, steward, dropboxKey, store, client } = await createSampleSpace();
+    const relay = new WebSocketRelaySyncShim({ httpClient });
+    await relay.registerSpace({ spaceDid: spaceKey.did, subdomain: 'cedar-studio' });
+
+    const appointments = new AppointmentsApp(client);
+    const publicFeed = new FeedApp({
+      space: client,
+      appId: DEFAULT_FEED_APP_ID,
+      mode: 'public-read',
+    });
+    const privateFeed = new FeedApp({
+      space: client,
+      appId: 'feed-private',
+      mode: 'private',
+    });
+    const inbox = new InboxApp(client);
+
+    const site: SiteDocument = {
+      version: 1,
+      spaceDid: spaceKey.did,
+      dropboxPubKey: toBase64Url(dropboxKey.publicKey),
+      profile: {
+        name: 'Cedar & Shears Studio',
+        tagline: 'Slow cuts by appointment',
+        locale: 'en',
+        timezone: 'America/Mexico_City',
+      },
+      services: [
+        {
+          id: 'svc-cut',
+          name: 'Classic Haircut',
+          durationMinutes: 45,
+          price: { amount: 35, currency: 'USD' },
+        },
+      ],
+      openingHours: [{ dayOfWeek: ['Tue', 'Wed', 'Thu'], opens: '09:30', closes: '18:30' }],
+      busySlots: [],
+      contactEnabled: true,
+    };
+    await appointments.saveStorefront(site);
+
+    const announcement = await publicFeed.post({
+      text: 'Open Saturday morning! <script>alert(1)</script>',
+      authorLabel: 'Studio Host',
+      tags: ['hours', 'promo'],
+    });
+    await publicFeed.post({
+      text: 'Internal reply that should stay off the storefront top-level feed',
+      replyToId: announcement.id,
+    });
+    await privateFeed.post({
+      text: 'CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC',
+      tags: ['internal'],
+    });
+
+    const transport = await relay.connect([spaceKey.did]);
+    await store.sync(transport);
+    await relay.disconnect();
+
+    const storefrontRes = await fetch(`${baseUrl}/`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(storefrontRes.status).toBe(200);
+    const html = await storefrontRes.text();
+
+    expect(html).toContain('Updates &amp; Announcements');
+    expect(html).toContain('Open Saturday morning! &lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).toContain('#hours');
+    expect(html).toContain('#promo');
+    expect(html).not.toContain('Internal reply that should stay off the storefront top-level feed');
+    expect(html).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
+
+    // Space-to-Space encrypted mail round-trip via InboxApp.composeEnvelope + PoW + Drop-Box
+    const peerSpace = await createSampleSpace();
+    const envelope = await InboxApp.composeEnvelope({
+      recipientSpaceDid: spaceKey.did,
+      recipientDropboxPubKey: dropboxKey.publicKey,
+      senderDid: peerSpace.steward.did,
+      replyTo: {
+        kind: 'molecular',
+        spaceDid: peerSpace.spaceKey.did,
+        dropboxPubKey: toBase64Url(peerSpace.dropboxKey.publicKey),
+      },
+      message: {
+        subject: 'Neighborhood Collaboration',
+        body: 'Would love to cross-list workshops next month.',
+        senderName: 'Alder Music Studio',
+      },
+    });
+
+    const pow = await solvePowChallenge({
+      spaceDid: spaceKey.did,
+      challenge: 'mail-e2e-challenge',
+      difficulty: 8,
+    });
+
+    const delivered = await submitDropBoxEnvelope({
+      endpointUrl: `${baseUrl}/api/dropbox`,
+      envelope,
+      botChallenge: pow,
+    });
+    expect(delivered.id).toMatch(/^dbx_/);
+
+    const dropBoxShim = new HttpDropBoxShim({ httpClient, ackSigner: steward });
+    const pending = await dropBoxShim.pullPending(spaceKey.did);
+    expect(pending).toHaveLength(1);
+
+    const ingested = await inbox.ingestEnvelope(pending[0]!.envelope, pending[0]!.receivedAt);
+    expect(ingested.subject).toBe('Neighborhood Collaboration');
+    expect(ingested.senderName).toBe('Alder Music Studio');
+    expect(ingested.replyTo).toEqual({
+      kind: 'molecular',
+      spaceDid: peerSpace.spaceKey.did,
+      dropboxPubKey: toBase64Url(peerSpace.dropboxKey.publicKey),
+    });
+
+    await dropBoxShim.acknowledge(spaceKey.did, pending[0]!.id);
+    expect(await dropBoxShim.pullPending(spaceKey.did)).toHaveLength(0);
   });
 });
