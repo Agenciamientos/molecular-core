@@ -6,6 +6,7 @@ import type {
   HandleLeaseStatus,
   PlanTier,
   QuotaStatus,
+  SpaceKind,
 } from '@molecular/protocol';
 
 import { PLAN_TIER_PRESETS } from '../config.js';
@@ -45,6 +46,8 @@ export interface PlanVoucherRow {
 export interface SpaceRow {
   space_did: string;
   account_id: string;
+  kind: SpaceKind;
+  nvme_cap_bytes: number | null;
   subdomain: string | null;
   custom_domain: string | null;
   nvme_used_bytes: number;
@@ -155,6 +158,21 @@ export interface BlocklistRow {
   value: string;
   reason: string;
   created_at: string;
+}
+
+export interface RootManifestRow {
+  account_id: string;
+  revision: number;
+  encrypted_manifest_json: string;
+  updated_at: string;
+}
+
+export interface ChatInviteHandoffRow {
+  token_hash: string;
+  space_did: string;
+  encrypted_invite_json: string;
+  created_at: string;
+  expires_at: string;
 }
 
 export interface AdminAuditLogRow {
@@ -451,15 +469,22 @@ export class ControlPlaneDb {
     spaceDid: string;
     accountId: string;
     subdomain?: string | null;
+    kind?: SpaceKind;
+    nvmeCapBytes?: number | null;
   }): SpaceRow {
     const now = new Date().toISOString();
     const subdomain = options.subdomain ? options.subdomain.toLowerCase() : null;
+    const kind: SpaceKind = options.kind ?? 'homestead';
+    const nvmeCapBytes =
+      options.nvmeCapBytes !== undefined && options.nvmeCapBytes !== null
+        ? Math.max(4_096, Math.floor(options.nvmeCapBytes))
+        : null;
     this.db
       .prepare(
-        `INSERT INTO spaces (space_did, account_id, subdomain, custom_domain, nvme_used_bytes, s3_used_bytes, status, created_at, updated_at)
-         VALUES (?, ?, ?, NULL, 0, 0, 'active', ?, ?)`,
+        `INSERT INTO spaces (space_did, account_id, kind, nvme_cap_bytes, subdomain, custom_domain, nvme_used_bytes, s3_used_bytes, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, 0, 0, 'active', ?, ?)`,
       )
-      .run(options.spaceDid, options.accountId, subdomain, now, now);
+      .run(options.spaceDid, options.accountId, kind, nvmeCapBytes, subdomain, now, now);
 
     return this.findSpaceByDid(options.spaceDid)!;
   }
@@ -1429,6 +1454,92 @@ export class ControlPlaneDb {
     };
   }
 
+  // --- Encrypted RootManifest Blind Sync (Spec 01 §5) ---
+
+  public getRootManifest(accountId: string): RootManifestRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM root_manifests WHERE account_id = ?')
+      .get(accountId) as RootManifestRow | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Atomically stores an encrypted RootManifest blob with optimistic concurrency
+   * (`expectedRevision` must match current revision, or 0 when creating).
+   */
+  public upsertRootManifest(input: {
+    accountId: string;
+    expectedRevision: number;
+    encryptedManifestJson: string;
+    nowIso?: string;
+  }): { ok: true; row: RootManifestRow } | { ok: false; currentRevision: number } {
+    const now = input.nowIso ?? new Date().toISOString();
+    return withTransaction(this.db, () => {
+      const existing = this.getRootManifest(input.accountId);
+      const currentRevision = existing ? Number(existing.revision) : 0;
+
+      if (currentRevision !== input.expectedRevision) {
+        return { ok: false as const, currentRevision };
+      }
+
+      const nextRevision = currentRevision + 1;
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO root_manifests (account_id, revision, encrypted_manifest_json, updated_at)
+             VALUES (?, ?, ?, ?)`,
+          )
+          .run(input.accountId, nextRevision, input.encryptedManifestJson, now);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE root_manifests
+             SET revision = ?, encrypted_manifest_json = ?, updated_at = ?
+             WHERE account_id = ? AND revision = ?`,
+          )
+          .run(nextRevision, input.encryptedManifestJson, now, input.accountId, currentRevision);
+      }
+
+      const updated = this.getRootManifest(input.accountId)!;
+      return { ok: true as const, row: updated };
+    });
+  }
+
+  // --- Transient Blind Chat Invite Handoffs (Stage 6) ---
+
+  public upsertChatInviteHandoff(input: {
+    tokenHash: string;
+    spaceDid: string;
+    encryptedInviteJson: string;
+    expiresAt: string;
+    nowIso?: string;
+  }): ChatInviteHandoffRow {
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO chat_invite_handoffs (token_hash, space_did, encrypted_invite_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(token_hash) DO UPDATE SET
+           space_did = excluded.space_did,
+           encrypted_invite_json = excluded.encrypted_invite_json,
+           expires_at = excluded.expires_at`,
+      )
+      .run(input.tokenHash, input.spaceDid, input.encryptedInviteJson, now, input.expiresAt);
+    return this.db
+      .prepare('SELECT * FROM chat_invite_handoffs WHERE token_hash = ?')
+      .get(input.tokenHash) as unknown as ChatInviteHandoffRow;
+  }
+
+  public findChatInviteHandoff(
+    tokenHash: string,
+    nowIso: string = new Date().toISOString(),
+  ): ChatInviteHandoffRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM chat_invite_handoffs WHERE token_hash = ? AND expires_at > ?')
+      .get(tokenHash, nowIso) as ChatInviteHandoffRow | undefined;
+    return row ?? null;
+  }
+
   public sweepExpired(nowIso: string = new Date().toISOString()): {
     challenges: number;
     sessions: number;
@@ -1445,6 +1556,7 @@ export class ControlPlaneDb {
     const inboxItems = Number(
       this.db.prepare('DELETE FROM inbox_buffer WHERE expires_at <= ?').run(nowIso).changes,
     );
+    this.db.prepare('DELETE FROM chat_invite_handoffs WHERE expires_at <= ?').run(nowIso);
     const mediaGrants = Number(
       this.db.prepare('DELETE FROM media_upload_grants WHERE expires_at <= ?').run(nowIso).changes,
     );

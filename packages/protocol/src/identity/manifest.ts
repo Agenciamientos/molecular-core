@@ -17,15 +17,21 @@ const DidKeyStringSchema = z.string().refine(isValidEd25519DidKey, {
   message: 'Must be a valid Ed25519 did:key identifier.',
 });
 
+export const SpaceKindSchema = z.enum(['homestead', 'chat', 'group']);
+export type SpaceKind = z.infer<typeof SpaceKindSchema>;
+
 export const PersonaSpaceRefSchema = z.object({
   spaceId: z.string().min(1),
   spaceDid: DidKeyStringSchema,
   role: z.enum(['steward', 'member', 'guest']),
+  kind: SpaceKindSchema.optional(),
+  label: z.string().min(1).max(120).optional(),
   joinedAt: z.string().datetime(),
 });
+export type PersonaSpaceRef = z.infer<typeof PersonaSpaceRefSchema>;
 
 export const PersonaRecordSchema = z.object({
-  id: z.string().uuid(),
+  id: z.union([z.literal('default-homestead'), z.string().uuid()]),
   did: DidKeyStringSchema,
   label: z.string().min(1).max(120),
   accentColor: z
@@ -34,14 +40,17 @@ export const PersonaRecordSchema = z.object({
     .optional(),
   spaces: z.array(PersonaSpaceRefSchema),
 });
+export type PersonaRecord = z.infer<typeof PersonaRecordSchema>;
 
 export const DeviceRecordSchema = z.object({
   did: DidKeyStringSchema,
   label: z.string().min(1).max(120),
   kind: z.enum(['local', 'custodial']),
+  x25519PubKey: z.string().min(1).optional(),
   addedAt: z.string().datetime(),
   revokedAt: z.string().datetime().nullable(),
 });
+export type DeviceRecord = z.infer<typeof DeviceRecordSchema>;
 
 export const RootManifestSchema = z.object({
   version: z.literal(1),

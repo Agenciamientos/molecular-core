@@ -1,14 +1,21 @@
 import {
   bytesToUtf8,
+  type CapabilityToken,
+  type Ed25519KeyPair,
+  type EphemeralChannel,
   fromBase64Url,
   type QuotaStatus,
+  randomBytes,
   type RelaySyncShim,
+  type SpaceKind,
   type SyncTransport,
   toBase64Url,
 } from '@molecular/protocol';
+import { ed25519 } from '@noble/curves/ed25519';
 
 import type { ShimHttpClient } from '../http/client.js';
 import {
+  buildWsCapAuthMessage,
   PruneResponseSchema,
   QuotaStatusSchema,
   type RedeemVoucherResponse,
@@ -100,6 +107,10 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   private connectedSpaceDids: string[] = [];
   private readonly frameListenersBySpace = new Map<string, Set<(frame: Uint8Array) => void>>();
   private readonly pendingFramesBySpace = new Map<string, Uint8Array[]>();
+  private readonly ephemeralListeners = new Map<
+    string,
+    Set<(bytes: Uint8Array, peerDid?: string) => void>
+  >();
   private readonly quotaListeners = new Set<(err: QuotaExceededError) => void>();
   private readonly errorListeners = new Set<(err: Error) => void>();
 
@@ -115,11 +126,15 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   public async registerSpace(options: {
     spaceDid: string;
     subdomain?: string;
+    kind?: SpaceKind;
+    nvmeCapBytes?: number | null;
   }): Promise<SpaceInfo> {
     return this.httpClient.requestJson('POST', '/api/v1/spaces', SpaceInfoSchema, {
       body: {
         spaceDid: options.spaceDid,
         ...(options.subdomain ? { subdomain: options.subdomain } : {}),
+        ...(options.kind ? { kind: options.kind } : {}),
+        ...(options.nvmeCapBytes !== undefined ? { nvmeCapBytes: options.nvmeCapBytes } : {}),
       },
     });
   }
@@ -161,6 +176,51 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       throw new Error('Cannot connect RelaySyncShim without an authenticated session token.');
     }
 
+    const authFrame: WsClientFrame = {
+      type: 'auth',
+      token,
+      spaceDids,
+    };
+    await this.openAuthenticatedSocket(authFrame, spaceDids);
+
+    const defaultSpaceDid = spaceDids.length === 1 ? spaceDids[0] : undefined;
+    return this.createTransportHandle(defaultSpaceDid);
+  }
+
+  /**
+   * Connects to `/ws/sync` as an invited non-owner peer (e.g., anonymous guest or
+   * team member) using a UCAN-aligned `CapabilityToken` + Ed25519 proof of possession.
+   * Requires zero server account or bearer token.
+   */
+  public async connectWithCapability(options: {
+    spaceDid: string;
+    capability: CapabilityToken;
+    actor: Ed25519KeyPair;
+  }): Promise<SyncTransport> {
+    if (options.capability.aud !== options.actor.did) {
+      throw new Error('Capability token audience (aud) must match actor.did.');
+    }
+    const nonce = toBase64Url(randomBytes(18));
+    const timestampMs = Date.now();
+    const proofMsg = buildWsCapAuthMessage(options.spaceDid, nonce, timestampMs);
+    const proofSignature = toBase64Url(ed25519.sign(proofMsg, options.actor.privateKey));
+
+    const authFrame: WsClientFrame = {
+      type: 'auth_cap',
+      spaceDid: options.spaceDid,
+      capability: options.capability,
+      nonce,
+      timestampMs,
+      proofSignature,
+    };
+    await this.openAuthenticatedSocket(authFrame, [options.spaceDid]);
+    return this.createTransportHandle(options.spaceDid);
+  }
+
+  private async openAuthenticatedSocket(
+    authFrame: WsClientFrame,
+    spaceDids: string[],
+  ): Promise<void> {
     await this.disconnect();
 
     const ws = this.webSocketFactory(this.wsUrl);
@@ -196,11 +256,6 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       }
 
       const onOpen = () => {
-        const authFrame: WsClientFrame = {
-          type: 'auth',
-          token,
-          spaceDids,
-        };
         ws.send(JSON.stringify(authFrame));
       };
 
@@ -264,9 +319,48 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       ws.addEventListener('error', onError);
       ws.addEventListener('close', onClose);
     });
+  }
 
-    const defaultSpaceDid = spaceDids.length === 1 ? spaceDids[0] : undefined;
-    return this.createTransportHandle(defaultSpaceDid);
+  /**
+   * Creates a Space-scoped `EphemeralChannel` (Spec 04 §2) over the active WebSocket
+   * for non-persisted real-time traffic (typing indicators, live presence, WebRTC signaling).
+   */
+  public createEphemeralChannel(spaceDid: string): EphemeralChannel {
+    return {
+      publish: async (topic: string, bytes: Uint8Array): Promise<void> => {
+        if (!this.socket || this.socket.readyState !== 1) {
+          throw new Error('WebSocketRelaySyncShim is not connected.');
+        }
+        const frame: WsClientFrame = {
+          type: 'ephemeral',
+          spaceDid,
+          topic,
+          payloadBase64: toBase64Url(bytes),
+        };
+        this.socket.send(JSON.stringify(frame));
+      },
+      subscribe: (
+        topic: string,
+        listener: (bytes: Uint8Array, peerDid?: string) => void,
+      ): (() => void) => {
+        const key = `${spaceDid}:${topic}`;
+        let set = this.ephemeralListeners.get(key);
+        if (!set) {
+          set = new Set();
+          this.ephemeralListeners.set(key, set);
+        }
+        set.add(listener);
+        return () => {
+          const current = this.ephemeralListeners.get(key);
+          if (current) {
+            current.delete(listener);
+            if (current.size === 0) {
+              this.ephemeralListeners.delete(key);
+            }
+          }
+        };
+      },
+    };
   }
 
   /**
@@ -294,9 +388,19 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
           listener(bytes.slice());
         }
       } else {
-        const queue = this.pendingFramesBySpace.get(frame.spaceDid) ?? [];
-        queue.push(bytes);
-        this.pendingFramesBySpace.set(frame.spaceDid, queue);
+        // Each sync_frame is a full merged Space snapshot; retain only the latest to avoid replaying stale snapshots.
+        this.pendingFramesBySpace.set(frame.spaceDid, [bytes]);
+      }
+      return;
+    }
+
+    if (frame.type === 'ephemeral') {
+      const bytes = fromBase64Url(frame.payloadBase64);
+      const listeners = this.ephemeralListeners.get(`${frame.spaceDid}:${frame.topic}`);
+      if (listeners && listeners.size > 0) {
+        for (const listener of listeners) {
+          listener(bytes.slice(), frame.senderDid);
+        }
       }
       return;
     }

@@ -65,7 +65,29 @@ export class SpaceStoreManager {
   private readonly payloadsDir: string;
   private readonly controlDb: ControlPlaneDb;
   private readonly handles = new Map<string, ManagedSpaceHandle>();
+  private readonly spaceLocks = new Map<string, Promise<unknown>>();
   private readonly schemes = createMolecularWillowSchemes();
+
+  /**
+   * Serializes read/write operations per Space so concurrent multi-user WebSocket
+   * peers never race inside Willow's underlying KvDriver or PayloadDriver.
+   */
+  private async withSpaceLock<T>(spaceDid: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.spaceLocks.get(spaceDid) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tracked = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.spaceLocks.set(spaceDid, tracked);
+    try {
+      return await run;
+    } finally {
+      if (this.spaceLocks.get(spaceDid) === tracked) {
+        this.spaceLocks.delete(spaceDid);
+      }
+    }
+  }
 
   constructor(options: {
     willowDbPath: string;
@@ -108,8 +130,10 @@ export class SpaceStoreManager {
   }
 
   public async exportSpaceArchive(spaceDid: string): Promise<Uint8Array> {
-    const { store } = this.getHandle(spaceDid);
-    return store.exportArchive();
+    return this.withSpaceLock(spaceDid, async () => {
+      const { store } = this.getHandle(spaceDid);
+      return store.exportArchive();
+    });
   }
 
   public async getPublicEntry(spaceDid: string, entryPath: string) {
@@ -123,15 +147,17 @@ export class SpaceStoreManager {
   }
 
   public async loadMaterializedControlState(spaceDid: string): Promise<MaterializedSpaceState | null> {
-    const { store } = this.getHandle(spaceDid);
-    const entries = await store.list({ prefix: '/_meta/control' });
-    if (entries.length === 0) {
-      return null;
-    }
-    const events: ControlEvent[] = entries.map((e) =>
-      ControlEventSchema.parse(JSON.parse(bytesToUtf8(e.bytes))),
-    );
-    return replayControlLog(events);
+    return this.withSpaceLock(spaceDid, async () => {
+      const { store } = this.getHandle(spaceDid);
+      const entries = await store.list({ prefix: '/_meta/control' });
+      if (entries.length === 0) {
+        return null;
+      }
+      const events: ControlEvent[] = entries.map((e) =>
+        ControlEventSchema.parse(JSON.parse(bytesToUtf8(e.bytes))),
+      );
+      return replayControlLog(events);
+    });
   }
 
   public async isAuthorizedSpaceMember(spaceDid: string, actorDid: string): Promise<boolean> {
@@ -158,6 +184,16 @@ export class SpaceStoreManager {
    * an account is at or over 100% quota so users can reclaim disk space.
    */
   public async ingestArchiveWithQuota(
+    spaceDid: string,
+    accountId: string,
+    archiveBytes: Uint8Array,
+  ): Promise<IngestArchiveResult> {
+    return this.withSpaceLock(spaceDid, () =>
+      this.ingestArchiveWithQuotaUnlocked(spaceDid, accountId, archiveBytes),
+    );
+  }
+
+  private async ingestArchiveWithQuotaUnlocked(
     spaceDid: string,
     accountId: string,
     archiveBytes: Uint8Array,
@@ -242,6 +278,9 @@ export class SpaceStoreManager {
       }
     }
 
+    const existingEntries = await handle.store.list({ prefix: '/' });
+    const existingByPath = new Map(existingEntries.map((e) => [e.path, e]));
+
     let resultingState: MaterializedSpaceState | null = null;
     if (mergedControlByPath.size > 0) {
       const sortedEvents = [...mergedControlByPath.entries()]
@@ -266,6 +305,17 @@ export class SpaceStoreManager {
       }
 
       for (const { record } of decodedRecords) {
+        // Historical entries already committed before a member was revoked remain valid;
+        // enforce active-member authorization strictly on new/updated entries.
+        const existing = existingByPath.get(record.path);
+        const alreadyCommittedBySameAuthor =
+          existing !== undefined &&
+          existing.authorDid === record.subspaceDid &&
+          Number(record.timestamp) <= existing.timestamp;
+        if (alreadyCommittedBySameAuthor) {
+          continue;
+        }
+
         if (
           !resultingState.members.has(record.subspaceDid) ||
           resultingState.revokedDids.has(record.subspaceDid)
@@ -280,8 +330,6 @@ export class SpaceStoreManager {
     }
 
     // 2. Estimate byte delta & enforce per-account NVMe quota (never blocking pure deletes/prunes!)
-    const existingEntries = await handle.store.list({ prefix: '/' });
-    const existingByPath = new Map(existingEntries.map((e) => [e.path, e]));
 
     let addedBytes = 0;
     let reclaimedEstimate = 0;
@@ -335,6 +383,27 @@ export class SpaceStoreManager {
         nvmeUsedBytes: quota.nvmeUsedBytes,
         nvmeLimitBytes: quota.nvmeLimitBytes,
         requiredBytes: projectedAccountUsage,
+      };
+    }
+
+    const spaceCapBytes =
+      spaceRow.nvme_cap_bytes !== null && spaceRow.nvme_cap_bytes !== undefined
+        ? Number(spaceRow.nvme_cap_bytes)
+        : null;
+    const projectedSpaceUsage = Number(spaceRow.nvme_used_bytes) + projectedDelta;
+    if (
+      hasNonZeroWrite &&
+      projectedDelta > 0 &&
+      spaceCapBytes !== null &&
+      projectedSpaceUsage > spaceCapBytes
+    ) {
+      return {
+        ok: false,
+        code: 'QUOTA_EXCEEDED',
+        message: 'Conversation Space NVMe cap exceeded. Prune old messages to free space.',
+        nvmeUsedBytes: Number(spaceRow.nvme_used_bytes),
+        nvmeLimitBytes: spaceCapBytes,
+        requiredBytes: projectedSpaceUsage,
       };
     }
 

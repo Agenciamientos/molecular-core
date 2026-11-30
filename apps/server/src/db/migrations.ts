@@ -217,6 +217,40 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_plan_vouchers_status ON plan_vouchers(status, created_at);
     `,
   },
+  {
+    version: 4,
+    name: '004_root_manifests',
+    sql: `
+      CREATE TABLE IF NOT EXISTS root_manifests (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+        encrypted_manifest_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 5,
+    name: '005_space_caps_and_kind',
+    sql: `
+      ALTER TABLE spaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'homestead' CHECK (kind IN ('homestead', 'chat', 'group'));
+      ALTER TABLE spaces ADD COLUMN nvme_cap_bytes INTEGER;
+    `,
+  },
+  {
+    version: 6,
+    name: '006_chat_invite_handoffs',
+    sql: `
+      CREATE TABLE IF NOT EXISTS chat_invite_handoffs (
+        token_hash TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        encrypted_invite_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_invite_handoffs_expires_at ON chat_invite_handoffs(expires_at);
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {

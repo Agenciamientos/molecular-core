@@ -43,6 +43,32 @@ export interface SpaceClientOptions {
   actorX25519?: X25519KeyPair;
   /** Optional Space Drop-Box private key (held by roles with `dropbox/decrypt`). */
   dropboxKeyPair?: X25519KeyPair;
+  /** Optional pre-unlocked historical epoch keys (e.g., handed off when authorizing a device). */
+  preloadedEpochKeys?: Record<number, Uint8Array>;
+}
+
+export interface EpochKeyRecipient {
+  did: string;
+  x25519PublicKey: Uint8Array;
+}
+
+export interface AuthorizeDeviceOptions {
+  deviceDid: string;
+  deviceX25519PublicKey: Uint8Array;
+  role?: SpaceRole;
+  /** All active recipients (including steward & authorized devices) who should receive the new epoch key. */
+  recipients: EpochKeyRecipient[];
+  signers?: Ed25519KeyPair[];
+  nowIso?: string;
+}
+
+export interface RevokeDeviceOptions {
+  targetDid: string;
+  reason?: string;
+  /** Remaining active recipients (excluding targetDid) who should receive the rotated epoch key. */
+  remainingRecipients: EpochKeyRecipient[];
+  signers?: Ed25519KeyPair[];
+  nowIso?: string;
 }
 
 export interface InitialAppSpec {
@@ -79,6 +105,14 @@ export class SpaceClient {
     this.actor = options.actor;
     this.actorX25519 = options.actorX25519;
     this.dropboxKeyPair = options.dropboxKeyPair;
+    if (options.preloadedEpochKeys) {
+      for (const [epochKeyId, rawKey] of Object.entries(options.preloadedEpochKeys)) {
+        const parsedId = Number(epochKeyId);
+        if (Number.isInteger(parsedId) && parsedId >= 1 && rawKey.length === 32) {
+          this.epochKeyCache.set(parsedId, rawKey);
+        }
+      }
+    }
   }
 
   public get spaceDid(): string {
@@ -239,6 +273,154 @@ export class SpaceClient {
     }
 
     throw new Error(`Epoch ${epochId} not found in Space Control Log.`);
+  }
+
+  /**
+   * Unwraps and returns all historical & current epoch keys accessible to this actor.
+   * Used when onboarding/authorizing a new device so it can read prior private records
+   * without holding the user's root mnemonic or persona private key.
+   */
+  public async exportUnlockedEpochKeys(): Promise<Record<number, Uint8Array>> {
+    const state = await this.loadState();
+    const out: Record<number, Uint8Array> = {};
+    for (let epochId = 1; epochId <= state.currentEpochId; epochId += 1) {
+      try {
+        out[epochId] = await this.getEpochKey(epochId);
+      } catch {
+        // Actor may not have been a member during older epochs; skip unavailable epochs.
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Rotates the Space's private encryption key to `currentEpochId + 1`, wrapping the
+   * fresh 32-byte key to every unique recipient in `recipients`.
+   */
+  public async rotateEpochKey(
+    recipients: EpochKeyRecipient[],
+    signers: Ed25519KeyPair[] = [this.actor],
+    nowIso?: string,
+  ): Promise<{ state: MaterializedSpaceState; epochId: number; epochKey: Uint8Array }> {
+    if (recipients.length === 0) {
+      throw new Error('At least one recipient is required to rotate epoch keys.');
+    }
+
+    const currentState = await this.loadState();
+    const nextEpochId = currentState.currentEpochId + 1;
+    const nextEpochKey = generateEpochKey();
+    const wrappedKeys: Record<string, string> = {};
+
+    const seen = new Set<string>();
+    for (const recipient of recipients) {
+      if (seen.has(recipient.did)) {
+        continue;
+      }
+      seen.add(recipient.did);
+      const wrapped = await wrapEpochKeyForRecipient(
+        nextEpochKey,
+        recipient.x25519PublicKey,
+        this.spaceDid,
+        nextEpochId,
+      );
+      wrappedKeys[recipient.did] = JSON.stringify(wrapped);
+    }
+
+    const nextState = await this.appendControlEvent(
+      {
+        type: 'molecular/control/key.rotate/v1',
+        payload: {
+          epochId: nextEpochId,
+          wrappedKeys,
+        },
+        timestamp: nowIso,
+      },
+      signers,
+    );
+
+    this.epochKeyCache.set(nextEpochId, nextEpochKey);
+    return { state: nextState, epochId: nextEpochId, epochKey: nextEpochKey };
+  }
+
+  /**
+   * Authorizes a per-browser/per-device `device_did` in `/_meta/control`, rotates the
+   * encryption epoch so the device receives its own wrapped key, and returns any unlocked
+   * historical epoch keys so the device can decrypt prior records without root seed access.
+   */
+  public async authorizeDevice(options: AuthorizeDeviceOptions): Promise<{
+    state: MaterializedSpaceState;
+    epochId: number;
+    historicalEpochKeys: Record<number, Uint8Array>;
+  }> {
+    const signers = options.signers ?? [this.actor];
+    const timestamp = options.nowIso ?? new Date().toISOString();
+    const historicalEpochKeys = await this.exportUnlockedEpochKeys();
+
+    let state = await this.loadState();
+    const existing = state.members.get(options.deviceDid);
+    const targetRole: SpaceRole = options.role ?? 'steward';
+
+    if (!existing || existing.role !== targetRole || existing.kind !== 'device') {
+      state = await this.appendControlEvent(
+        {
+          type: 'molecular/control/member.add/v1',
+          payload: {
+            targetDid: options.deviceDid,
+            role: targetRole,
+            kind: 'device',
+          },
+          timestamp,
+        },
+        signers,
+      );
+    }
+
+    const mergedRecipients: EpochKeyRecipient[] = [
+      ...options.recipients,
+      { did: options.deviceDid, x25519PublicKey: options.deviceX25519PublicKey },
+    ];
+
+    const rotated = await this.rotateEpochKey(mergedRecipients, signers, timestamp);
+    historicalEpochKeys[rotated.epochId] = rotated.epochKey;
+
+    return {
+      state: rotated.state,
+      epochId: rotated.epochId,
+      historicalEpochKeys,
+    };
+  }
+
+  /**
+   * Revokes a lost or compromised device/member in `/_meta/control` and immediately
+   * rotates the Space encryption epoch so future private writes are unreadable to it.
+   */
+  public async revokeDevice(options: RevokeDeviceOptions): Promise<{
+    state: MaterializedSpaceState;
+    epochId: number;
+  }> {
+    const signers = options.signers ?? [this.actor];
+    const timestamp = options.nowIso ?? new Date().toISOString();
+
+    await this.appendControlEvent(
+      {
+        type: 'molecular/control/member.revoke/v1',
+        payload: {
+          targetDid: options.targetDid,
+          reason: options.reason ?? 'device-revoked',
+        },
+        timestamp,
+      },
+      signers,
+    );
+
+    const filteredRecipients = options.remainingRecipients.filter(
+      (r) => r.did !== options.targetDid,
+    );
+    const rotated = await this.rotateEpochKey(filteredRecipients, signers, timestamp);
+    return {
+      state: rotated.state,
+      epochId: rotated.epochId,
+    };
   }
 
   public async putAppJson(

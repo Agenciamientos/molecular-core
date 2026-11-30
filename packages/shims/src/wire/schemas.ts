@@ -1,9 +1,12 @@
 import {
+  CapabilityTokenSchema,
   DropBoxEnvelopeSchema,
+  EncryptedRootManifestSchema,
   HandleLeaseKindSchema,
   isValidEd25519DidKey,
   ReservedHandleInfoSchema,
   SignedHandleLeaseReceiptSchema,
+  SpaceKindSchema,
   utf8ToBytes,
 } from '@molecular/protocol';
 import { z } from 'zod';
@@ -38,6 +41,14 @@ export function buildAuthChallengeMessage(nonce: string, origin: string): Uint8A
 
 export function buildDropBoxAckMessage(spaceDid: string, itemId: string): Uint8Array {
   return utf8ToBytes(`molecular/dropbox-ack/v1:${spaceDid}:${itemId}`);
+}
+
+export function buildWsCapAuthMessage(
+  spaceDid: string,
+  nonce: string,
+  timestampMs: number,
+): Uint8Array {
+  return utf8ToBytes(`molecular/ws-cap-auth/v1:${spaceDid}:${nonce}:${timestampMs}`);
 }
 
 // --- Sovereign Auth Wire Schemas ---
@@ -131,11 +142,15 @@ export const QuotaStatusSchema = z.object({
 export const RegisterSpaceRequestSchema = z.object({
   spaceDid: DidKeySchema,
   subdomain: SubdomainSchema.optional(),
+  kind: SpaceKindSchema.optional(),
+  nvmeCapBytes: z.number().int().min(4_096).max(50_000_000).nullable().optional(),
 });
 
 export const SpaceInfoSchema = z.object({
   spaceDid: DidKeySchema,
   accountId: z.string().min(1),
+  kind: SpaceKindSchema.optional(),
+  nvmeCapBytes: z.number().int().positive().nullable().optional(),
   subdomain: z.string().nullable(),
   customDomain: z.string().nullable(),
   nvmeUsedBytes: z.number().int().nonnegative(),
@@ -277,11 +292,21 @@ export const MediaDeleteRequestSchema = z.object({
 
 // --- WebSocket Sync Protocol Frames ---
 
+export const MAX_EPHEMERAL_PAYLOAD_BASE64_CHARS = 24_000;
+
 export const WsClientFrameSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('auth'),
     token: z.string().min(1),
     spaceDids: z.array(DidKeySchema).min(1).max(64),
+  }),
+  z.object({
+    type: z.literal('auth_cap'),
+    spaceDid: DidKeySchema,
+    capability: CapabilityTokenSchema,
+    nonce: z.string().min(16).max(128),
+    timestampMs: z.number().int().positive(),
+    proofSignature: z.string().min(1),
   }),
   z.object({
     type: z.literal('sync_push'),
@@ -291,6 +316,12 @@ export const WsClientFrameSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('sync_pull'),
     spaceDid: DidKeySchema,
+  }),
+  z.object({
+    type: z.literal('ephemeral'),
+    spaceDid: DidKeySchema,
+    topic: z.string().min(1).max(64),
+    payloadBase64: z.string().max(MAX_EPHEMERAL_PAYLOAD_BASE64_CHARS),
   }),
 ]);
 export type WsClientFrame = z.infer<typeof WsClientFrameSchema>;
@@ -312,6 +343,13 @@ export const WsServerFrameSchema = z.discriminatedUnion('type', [
     nvmeLimitBytes: z.number().int().positive(),
   }),
   z.object({
+    type: z.literal('ephemeral'),
+    spaceDid: DidKeySchema,
+    senderDid: DidKeySchema,
+    topic: z.string().min(1).max(64),
+    payloadBase64: z.string().max(MAX_EPHEMERAL_PAYLOAD_BASE64_CHARS),
+  }),
+  z.object({
     type: z.literal('quota_exceeded'),
     spaceDid: DidKeySchema,
     nvmeUsedBytes: z.number().int().nonnegative(),
@@ -325,3 +363,71 @@ export const WsServerFrameSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;
+
+// --- Encrypted RootManifest Sync Wire Schemas (Spec 01 §5) ---
+
+export const MAX_ROOT_MANIFEST_CIPHERTEXT_CHARS = 96_000;
+
+export const RootManifestRecordResponseSchema = z.object({
+  revision: z.number().int().min(1),
+  encryptedManifest: EncryptedRootManifestSchema,
+  updatedAt: z.string().datetime(),
+});
+export type RootManifestRecordResponse = z.infer<typeof RootManifestRecordResponseSchema>;
+
+export const GetRootManifestResponseSchema = z.object({
+  manifest: RootManifestRecordResponseSchema.nullable(),
+});
+export type GetRootManifestResponse = z.infer<typeof GetRootManifestResponseSchema>;
+
+export const PutRootManifestRequestSchema = z.object({
+  /** Optimistic concurrency token: 0 when creating for the first time, or the last known revision. */
+  expectedRevision: z.number().int().nonnegative(),
+  encryptedManifest: EncryptedRootManifestSchema.refine(
+    (m) => m.ciphertext.length <= MAX_ROOT_MANIFEST_CIPHERTEXT_CHARS,
+    { message: 'Encrypted RootManifest exceeds maximum allowed size.' },
+  ),
+});
+export type PutRootManifestRequest = z.infer<typeof PutRootManifestRequestSchema>;
+
+export const PutRootManifestResponseSchema = z.object({
+  revision: z.number().int().min(1),
+  updatedAt: z.string().datetime(),
+});
+export type PutRootManifestResponse = z.infer<typeof PutRootManifestResponseSchema>;
+
+// --- Transient Blind Chat Invite Handoff Wire Schemas (Stage 6) ---
+
+export const ChatInvitePayloadSchema = z.object({
+  spaceDid: DidKeySchema,
+  businessName: z.string().min(1).max(160),
+  capability: CapabilityTokenSchema,
+  createdAt: z.string().datetime(),
+});
+export type ChatInvitePayload = z.infer<typeof ChatInvitePayloadSchema>;
+
+export const PublishChatInviteRequestSchema = z.object({
+  replyToken: z.string().min(16).max(128),
+  spaceDid: DidKeySchema,
+  encryptedInvite: DropBoxEnvelopeSchema,
+  ttlSeconds: z.number().int().min(60).max(7 * 24 * 3600).optional(),
+});
+export type PublishChatInviteRequest = z.infer<typeof PublishChatInviteRequestSchema>;
+
+export const PublishChatInviteResponseSchema = z.object({
+  ok: z.literal(true),
+  expiresAt: z.string().datetime(),
+});
+export type PublishChatInviteResponse = z.infer<typeof PublishChatInviteResponseSchema>;
+
+export const PollChatInviteResponseSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('pending'),
+  }),
+  z.object({
+    status: z.literal('ready'),
+    encryptedInvite: DropBoxEnvelopeSchema,
+    expiresAt: z.string().datetime(),
+  }),
+]);
+export type PollChatInviteResponse = z.infer<typeof PollChatInviteResponseSchema>;

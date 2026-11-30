@@ -1,6 +1,9 @@
 export {
+  type AuthorizeDeviceOptions,
   type CreateSpaceOptions,
+  type EpochKeyRecipient,
   type InitialAppSpec,
+  type RevokeDeviceOptions,
   SpaceClient,
   type SpaceClientOptions,
 } from './space/space-client.js';

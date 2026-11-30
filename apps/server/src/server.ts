@@ -26,6 +26,7 @@ import {
   S3ObjectStorageAdapter,
 } from './media/object-storage.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerChatInviteRoutes } from './routes/chat-invites.js';
 import { registerDropBoxRoutes } from './routes/dropbox.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerSpaceRoutes } from './routes/spaces.js';
@@ -194,6 +195,12 @@ export async function createMolecularServer(
     spaceStoreManager,
     botChallengeVerifier,
     pushSender,
+  });
+  registerChatInviteRoutes(app, {
+    config,
+    controlDb,
+    authService,
+    now: options.now,
   });
   registerMediaRoutes(app, { config, controlDb, authService, objectStorage });
   registerStorefrontRoutes(app, {

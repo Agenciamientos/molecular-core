@@ -1,6 +1,7 @@
 import type { SpaceClient } from '@molecular/core';
 import {
   type DropBoxInnerPayload,
+  isValidEd25519DidKey,
   type SiteDocument,
   SiteDocumentSchema,
 } from '@molecular/protocol';
@@ -14,6 +15,13 @@ export const CONTACT_MESSAGE_SCHEMA_URI =
 export const AppointmentStatusSchema = z.enum(['pending', 'approved', 'declined', 'completed']);
 export type AppointmentStatus = z.infer<typeof AppointmentStatusSchema>;
 
+export const LiveChatRequestSchema = z.object({
+  guestDid: z.string().refine(isValidEd25519DidKey, { message: 'Invalid guest did:key.' }),
+  guestX25519PubKey: z.string().min(32).max(128),
+  replyToken: z.string().min(16).max(128),
+});
+export type LiveChatRequest = z.infer<typeof LiveChatRequestSchema>;
+
 export const BookingRequestBodySchema = z.object({
   serviceId: z.string().min(1).max(64),
   requestedStart: z.string().datetime(),
@@ -21,6 +29,7 @@ export const BookingRequestBodySchema = z.object({
   customerName: z.string().trim().min(1).max(120),
   contact: z.string().trim().min(1).max(160),
   notes: z.string().trim().max(1000).optional(),
+  liveChat: LiveChatRequestSchema.optional(),
 });
 export type BookingRequestBody = z.infer<typeof BookingRequestBodySchema>;
 
@@ -33,6 +42,8 @@ export const AppointmentRecordSchema = z.object({
   customerName: z.string().min(1),
   contact: z.string().min(1),
   notes: z.string().optional(),
+  liveChat: LiveChatRequestSchema.optional(),
+  chatSpaceDid: z.string().min(1).optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });
@@ -42,6 +53,7 @@ export const ContactMessageBodySchema = z.object({
   fromName: z.string().trim().min(1).max(120),
   contact: z.string().trim().min(1).max(160),
   message: z.string().trim().min(1).max(2000),
+  liveChat: LiveChatRequestSchema.optional(),
 });
 export type ContactMessageBody = z.infer<typeof ContactMessageBodySchema>;
 
@@ -51,6 +63,8 @@ export const ContactMessageRecordSchema = z.object({
   contact: z.string().min(1),
   message: z.string().min(1),
   read: z.boolean(),
+  liveChat: LiveChatRequestSchema.optional(),
+  chatSpaceDid: z.string().min(1).optional(),
   createdAt: z.string().datetime(),
 });
 export type ContactMessageRecord = z.infer<typeof ContactMessageRecordSchema>;
@@ -150,6 +164,7 @@ export class AppointmentsApp {
         customerName: body.customerName,
         contact: body.contact,
         ...(body.notes ? { notes: body.notes } : {}),
+        ...(body.liveChat ? { liveChat: body.liveChat } : {}),
         createdAt: nowIso,
         updatedAt: nowIso,
       });
@@ -165,6 +180,7 @@ export class AppointmentsApp {
         contact: body.contact,
         message: body.message,
         read: false,
+        ...(body.liveChat ? { liveChat: body.liveChat } : {}),
         createdAt: nowIso,
       });
       await this.space.putAppJson('contact', record.id, record, 'private');
@@ -202,6 +218,47 @@ export class AppointmentsApp {
       read: true,
     });
     await this.space.putAppJson('contact', messageId, updated, 'private');
+    return updated;
+  }
+
+  public async attachChatSpaceToMessage(
+    messageId: string,
+    chatSpaceDid: string,
+  ): Promise<ContactMessageRecord> {
+    const existingRaw = await this.space.getAppJson<unknown>('contact', messageId, 'private');
+    if (!existingRaw) {
+      throw new Error(`Contact message "${messageId}" not found.`);
+    }
+    const existing = ContactMessageRecordSchema.parse(existingRaw);
+    const updated: ContactMessageRecord = ContactMessageRecordSchema.parse({
+      ...existing,
+      read: true,
+      chatSpaceDid,
+    });
+    await this.space.putAppJson('contact', messageId, updated, 'private');
+    return updated;
+  }
+
+  public async attachChatSpaceToAppointment(
+    appointmentId: string,
+    chatSpaceDid: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<AppointmentRecord> {
+    const existingRaw = await this.space.getAppJson<unknown>(
+      'appointments',
+      appointmentId,
+      'private',
+    );
+    if (!existingRaw) {
+      throw new Error(`Appointment "${appointmentId}" not found.`);
+    }
+    const existing = AppointmentRecordSchema.parse(existingRaw);
+    const updated: AppointmentRecord = AppointmentRecordSchema.parse({
+      ...existing,
+      chatSpaceDid,
+      updatedAt: nowIso,
+    });
+    await this.space.putAppJson('appointments', appointmentId, updated, 'private');
     return updated;
   }
 

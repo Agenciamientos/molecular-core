@@ -13,4 +13,6 @@ export {
   type ContactMessageRecord,
   ContactMessageRecordSchema,
   type ExportAndClearResult,
+  type LiveChatRequest,
+  LiveChatRequestSchema,
 } from './appointments-app.js';

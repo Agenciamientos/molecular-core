@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import {
   ClaimHandleRequestSchema,
   PruneRequestSchema,
+  PutRootManifestRequestSchema,
   RedeemVoucherRequestSchema,
   RegisterSpaceRequestSchema,
   SubdomainSchema,
@@ -65,6 +66,8 @@ function serializeSpace(
   return {
     spaceDid: row.space_did,
     accountId: row.account_id,
+    kind: row.kind ?? 'homestead',
+    nvmeCapBytes: row.nvme_cap_bytes !== null && row.nvme_cap_bytes !== undefined ? Number(row.nvme_cap_bytes) : null,
     subdomain: row.subdomain,
     customDomain: row.custom_domain,
     nvmeUsedBytes: row.nvme_used_bytes,
@@ -107,6 +110,68 @@ export function registerSpaceRoutes(
     }
     return reply.code(200).send(quota);
   });
+
+  app.get('/api/v1/account/manifest', async (req, reply) => {
+    if (!assertCoreHost(req, reply, config, controlDb)) return;
+    const auth = requireAuth(req, reply, authService);
+    if (!auth) return;
+
+    const row = controlDb.getRootManifest(auth.account.id);
+    if (!row) {
+      return reply.code(200).send({ manifest: null });
+    }
+
+    return reply.code(200).send({
+      manifest: {
+        revision: Number(row.revision),
+        encryptedManifest: JSON.parse(row.encrypted_manifest_json),
+        updatedAt: row.updated_at,
+      },
+    });
+  });
+
+  app.put(
+    '/api/v1/account/manifest',
+    {
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: '1 minute',
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      const parsed = PutRootManifestRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+
+      const result = controlDb.upsertRootManifest({
+        accountId: auth.account.id,
+        expectedRevision: parsed.data.expectedRevision,
+        encryptedManifestJson: JSON.stringify(parsed.data.encryptedManifest),
+        nowIso: new Date(nowMs()).toISOString(),
+      });
+
+      if (!result.ok) {
+        return reply.code(409).send({
+          code: 'MANIFEST_CONFLICT',
+          message: `RootManifest revision conflict: expected ${parsed.data.expectedRevision}, current is ${result.currentRevision}.`,
+          currentRevision: result.currentRevision,
+        });
+      }
+
+      return reply.code(200).send({
+        revision: Number(result.row.revision),
+        updatedAt: result.row.updated_at,
+      });
+    },
+  );
 
   app.post(
     '/api/v1/account/redeem-voucher',
@@ -198,7 +263,15 @@ export function registerSpaceRoutes(
       return;
     }
 
-    const { spaceDid, subdomain } = parsed.data;
+    const { spaceDid, subdomain, kind: requestedKind, nvmeCapBytes } = parsed.data;
+    const spaceKind = requestedKind ?? 'homestead';
+    const effectiveSubdomain = spaceKind === 'homestead' ? subdomain : undefined;
+    const effectiveNvmeCapBytes =
+      nvmeCapBytes !== undefined
+        ? nvmeCapBytes
+        : spaceKind === 'chat'
+          ? 256 * 1024 // Default 256 KB per dedicated conversation Space
+          : null;
     const currentMs = nowMs();
     const nowIso = new Date(currentMs).toISOString();
 
@@ -222,21 +295,43 @@ export function registerSpaceRoutes(
         .send(serializeSpace(existingSpace, controlDb, handleRegistrySigner, nowIso));
     }
 
-    const maxSpaces = PLAN_TIER_PRESETS[auth.account.plan_tier].maxSpaces;
-    const activeSpacesCount = controlDb
+    const accountSpaces = controlDb
       .listSpacesByAccount(auth.account.id)
-      .filter((s) => s.status === 'active').length;
-    if (activeSpacesCount >= maxSpaces) {
-      return reply.code(403).send({
-        code: 'SPACE_LIMIT_REACHED',
-        message: `Your ${auth.account.plan_tier} plan allows up to ${maxSpaces} active Spaces.`,
-      });
+      .filter((s) => s.status === 'active');
+
+    if (spaceKind === 'homestead') {
+      const maxSpaces = PLAN_TIER_PRESETS[auth.account.plan_tier].maxSpaces;
+      const activeHomesteadCount = accountSpaces.filter(
+        (s) => (s.kind ?? 'homestead') === 'homestead',
+      ).length;
+      if (activeHomesteadCount >= maxSpaces) {
+        return reply.code(403).send({
+          code: 'SPACE_LIMIT_REACHED',
+          message: `Your ${auth.account.plan_tier} plan allows up to ${maxSpaces} active Spaces.`,
+        });
+      }
+    } else {
+      const maxNonHomesteadByTier = { free: 25, starter: 100, pro: 500 } as const;
+      const maxSecondary = maxNonHomesteadByTier[auth.account.plan_tier];
+      const activeSecondaryCount = accountSpaces.filter(
+        (s) => (s.kind ?? 'homestead') !== 'homestead',
+      ).length;
+      if (activeSecondaryCount >= maxSecondary) {
+        return reply.code(403).send({
+          code: 'SPACE_LIMIT_REACHED',
+          message: `Your ${auth.account.plan_tier} plan allows up to ${maxSecondary} active chat/group Spaces.`,
+        });
+      }
     }
 
-    if (subdomain && (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain))) {
+    if (
+      effectiveSubdomain &&
+      (RESERVED_SUBDOMAINS.has(effectiveSubdomain) ||
+        controlDb.isBlocked('subdomain', effectiveSubdomain))
+    ) {
       return reply.code(409).send({
         code: 'SUBDOMAIN_UNAVAILABLE',
-        message: `Subdomain "${subdomain}" is reserved or unavailable.`,
+        message: `Subdomain "${effectiveSubdomain}" is reserved or unavailable.`,
       });
     }
 
@@ -245,48 +340,48 @@ export function registerSpaceRoutes(
         let resolvedSubdomain: string | null = null;
         let shouldReserveVanity = false;
 
-        if (subdomain) {
+        if (effectiveSubdomain) {
           if (auth.account.plan_tier === 'free') {
             // Free accounts receive a random 3-letter suffix on pathed URLs (`sites.<domain>/@handle-xyz`)
             // and automatically receive a 30-day soft reservation on the clean vanity handle if available.
-            resolvedSubdomain = allocateFreeHandle(subdomain, controlDb, nowIso);
+            resolvedSubdomain = allocateFreeHandle(effectiveSubdomain, controlDb, nowIso);
             const canReserveClean =
               config.handleReservationDays > 0 &&
-              !controlDb.findSpaceBySubdomain(subdomain) &&
-              !controlDb.findHandleAlias(subdomain) &&
-              !controlDb.findActiveHandleLease(subdomain, nowIso) &&
+              !controlDb.findSpaceBySubdomain(effectiveSubdomain) &&
+              !controlDb.findHandleAlias(effectiveSubdomain) &&
+              !controlDb.findActiveHandleLease(effectiveSubdomain, nowIso) &&
               controlDb.countActiveReservationsForAccount(auth.account.id, nowIso) <
                 MAX_ACTIVE_FREE_RESERVATIONS_PER_ACCOUNT;
             shouldReserveVanity = canReserveClean;
           } else {
-            const existingSub = controlDb.findSpaceBySubdomain(subdomain);
+            const existingSub = controlDb.findSpaceBySubdomain(effectiveSubdomain);
             if (existingSub && existingSub.space_did !== spaceDid) {
-              const err = new Error(`Subdomain "${subdomain}" is already claimed.`) as Error & {
+              const err = new Error(`Subdomain "${effectiveSubdomain}" is already claimed.`) as Error & {
                 code?: string;
               };
               err.code = 'SUBDOMAIN_TAKEN';
               throw err;
             }
-            const existingAlias = controlDb.findHandleAlias(subdomain);
+            const existingAlias = controlDb.findHandleAlias(effectiveSubdomain);
             if (existingAlias && existingAlias.target_space_did !== spaceDid) {
-              const err = new Error(`Subdomain "${subdomain}" is already claimed.`) as Error & {
+              const err = new Error(`Subdomain "${effectiveSubdomain}" is already claimed.`) as Error & {
                 code?: string;
               };
               err.code = 'SUBDOMAIN_TAKEN';
               throw err;
             }
-            const activeLease = controlDb.findActiveHandleLease(subdomain, nowIso);
+            const activeLease = controlDb.findActiveHandleLease(effectiveSubdomain, nowIso);
             if (activeLease && activeLease.owner_account_id !== auth.account.id) {
               const err = new Error(
                 activeLease.status === 'reserved'
-                  ? `Handle "${subdomain}" is currently reserved until ${activeLease.expires_at ?? 'expiry'}.`
-                  : `Subdomain "${subdomain}" is already claimed.`,
+                  ? `Handle "${effectiveSubdomain}" is currently reserved until ${activeLease.expires_at ?? 'expiry'}.`
+                  : `Subdomain "${effectiveSubdomain}" is already claimed.`,
               ) as Error & { code?: string; reservedUntil?: string | null };
               err.code = activeLease.status === 'reserved' ? 'HANDLE_RESERVED' : 'SUBDOMAIN_TAKEN';
               err.reservedUntil = activeLease.expires_at;
               throw err;
             }
-            resolvedSubdomain = subdomain;
+            resolvedSubdomain = effectiveSubdomain;
           }
         }
 
@@ -294,6 +389,8 @@ export function registerSpaceRoutes(
           spaceDid,
           accountId: auth.account.id,
           subdomain: resolvedSubdomain,
+          kind: spaceKind,
+          nvmeCapBytes: effectiveNvmeCapBytes,
         });
 
         if (resolvedSubdomain) {

@@ -7,16 +7,22 @@ import { DEFAULT_FEED_APP_ID, FeedApp } from '@molecular/app-feed';
 import { InboxApp } from '@molecular/app-inbox';
 import { SpaceClient, WillowSpaceStore } from '@molecular/core';
 import {
+  bytesToUtf8,
   generateEd25519KeyPair,
   generateX25519KeyPair,
+  issueCapabilityToken,
+  type RootManifest,
   sealDropBoxEnvelope,
   type SiteDocument,
   toBase64Url,
+  utf8ToBytes,
 } from '@molecular/protocol';
 import {
   CustodialIdentityShim,
+  HttpChatInviteShim,
   HttpDropBoxShim,
   HttpMediaShim,
+  HttpRootManifestShim,
   QuotaExceededError,
   ShimHttpClient,
   ShimHttpError,
@@ -740,5 +746,318 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
 
     await dropBoxShim.acknowledge(spaceKey.did, pending[0]!.id);
     expect(await dropBoxShim.pullPending(spaceKey.did)).toHaveLength(0);
+  });
+
+  it('blind-syncs encrypted RootManifest with optimistic revision concurrency', async () => {
+    const { baseUrl } = await startTestServer();
+    const httpClient = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient });
+    const unlocked = await identity.unlock();
+    const manifestKey = await unlocked.getRootManifestKey();
+    const manifestShim = new HttpRootManifestShim({ http: httpClient });
+
+    // Unauthenticated manifest fetch must fail with 401
+    const unauthRes = await fetch(`${baseUrl}/api/v1/account/manifest`);
+    expect(unauthRes.status).toBe(401);
+
+    // Initially empty
+    expect(await manifestShim.pull(manifestKey)).toBeNull();
+
+    const spaceKey = generateEd25519KeyPair();
+    const deviceKey = generateEd25519KeyPair();
+    const initialManifest: RootManifest = {
+      version: 1,
+      updatedAt: '2026-11-30T11:40:00.000Z',
+      personas: [
+        {
+          id: 'default-homestead',
+          did: unlocked.deviceDid,
+          label: 'Homestead',
+          spaces: [
+            {
+              spaceId: 'default',
+              spaceDid: spaceKey.did,
+              role: 'steward',
+              kind: 'homestead',
+              joinedAt: '2026-11-30T11:40:00.000Z',
+            },
+          ],
+        },
+      ],
+      devices: [
+        {
+          did: deviceKey.did,
+          label: 'Chrome on Linux',
+          kind: 'local',
+          addedAt: '2026-11-30T11:40:00.000Z',
+          revokedAt: null,
+        },
+      ],
+    };
+
+    // Push revision 1
+    const pushed1 = await manifestShim.push(initialManifest, manifestKey, 0);
+    expect(pushed1.revision).toBe(1);
+
+    // Pull & decrypt
+    const pulled1 = await manifestShim.pull(manifestKey);
+    expect(pulled1).not.toBeNull();
+    expect(pulled1!.revision).toBe(1);
+    expect(pulled1!.manifest).toEqual(initialManifest);
+
+    // Stale expectedRevision must reject with 409 MANIFEST_CONFLICT
+    await expect(manifestShim.push(initialManifest, manifestKey, 0)).rejects.toSatisfy(
+      (err: unknown) => err instanceof ShimHttpError && err.status === 409 && err.code === 'MANIFEST_CONFLICT',
+    );
+
+    // Valid update with expectedRevision=1 succeeds -> revision 2
+    const updatedManifest: RootManifest = {
+      ...initialManifest,
+      updatedAt: '2026-11-30T11:41:00.000Z',
+      devices: [
+        {
+          ...initialManifest.devices[0]!,
+          revokedAt: '2026-11-30T11:41:00.000Z',
+        },
+      ],
+    };
+    const pushed2 = await manifestShim.push(updatedManifest, manifestKey, 1);
+    expect(pushed2.revision).toBe(2);
+
+    const pulled2 = await manifestShim.pull(manifestKey);
+    expect(pulled2!.revision).toBe(2);
+    expect(pulled2!.manifest.devices[0]?.revokedAt).toBe('2026-11-30T11:41:00.000Z');
+  });
+
+  it('supports capability-authorized guest sync, live EphemeralChannel, and per-chat NVMe caps on Dedicated Conversation Spaces', async () => {
+    const { baseUrl } = await startTestServer();
+
+    // 1. Business owner signs in and has a primary free storefront Space
+    const ownerHttp = new ShimHttpClient({ baseUrl });
+    const ownerIdentity = new SovereignIdentityShim({ httpClient: ownerHttp });
+    await ownerIdentity.unlock();
+    const ownerRelay = new WebSocketRelaySyncShim({ httpClient: ownerHttp });
+
+    const storefrontSpaceKey = generateEd25519KeyPair();
+    const storefrontReg = await ownerRelay.registerSpace({
+      spaceDid: storefrontSpaceKey.did,
+      subdomain: 'chat-host-demo',
+      kind: 'homestead',
+    });
+    expect(storefrontReg.kind).toBe('homestead');
+    expect(storefrontReg.subdomain).toMatch(/^chat-host-demo-[a-z]{3}$/);
+
+    // 2. Business spawns a Dedicated Conversation Space (kind='chat', 12 KB cap, no subdomain)
+    const chatSpaceKey = generateEd25519KeyPair();
+    const ownerSteward = generateEd25519KeyPair();
+    const ownerStewardX25519 = generateX25519KeyPair();
+    const chatDropbox = generateX25519KeyPair();
+
+    const chatReg = await ownerRelay.registerSpace({
+      spaceDid: chatSpaceKey.did,
+      kind: 'chat',
+      nvmeCapBytes: 12_000,
+    });
+    expect(chatReg.kind).toBe('chat');
+    expect(chatReg.subdomain).toBeNull();
+    expect(chatReg.nvmeCapBytes).toBe(12_000);
+
+    // 3. Anonymous storefront guest generates local ephemeral keypair (NO server account!)
+    const guestSign = generateEd25519KeyPair();
+    const guestX25519 = generateX25519KeyPair();
+
+    // Owner initializes Conversation Space, adds guest as member, rotates Epoch 2, posts welcome message
+    const ownerChatStore = new WillowSpaceStore({
+      spaceDid: chatSpaceKey.did,
+      defaultSigner: ownerSteward,
+    });
+    const ownerChatClient = await SpaceClient.createSpace({
+      store: ownerChatStore,
+      spaceKeyPair: chatSpaceKey,
+      initialSteward: ownerSteward,
+      initialStewardX25519: ownerStewardX25519,
+      dropboxKeyPair: chatDropbox,
+    });
+    await ownerChatClient.authorizeDevice({
+      deviceDid: guestSign.did,
+      deviceX25519PublicKey: guestX25519.publicKey,
+      role: 'member',
+      recipients: [{ did: ownerSteward.did, x25519PublicKey: ownerStewardX25519.publicKey }],
+    });
+    await ownerChatClient.putAppJson(
+      'chat',
+      'msg-1',
+      { sender: 'Business', text: 'Welcome! How can I help?' },
+      'private',
+    );
+
+    const ownerTransport = await ownerRelay.connect([chatSpaceKey.did]);
+    await ownerChatStore.sync(ownerTransport);
+
+    // 4. Owner issues a scoped UCAN capability token and delivers it via blind HPKE chat-invite handoff
+    const guestCap = issueCapabilityToken({
+      issuer: ownerSteward,
+      audienceDid: guestSign.did,
+      spaceDid: chatSpaceKey.did,
+      caps: [
+        { with: 'app:chat', can: 'app/read' },
+        { with: 'app:chat', can: 'app/write' },
+      ],
+      exp: Date.now() + 60_000,
+    });
+
+    const replyToken = 'guest-reply-token-e2e-0123456789abcdef';
+    const ownerInviteShim = new HttpChatInviteShim({ http: ownerHttp });
+    const guestHttp = new ShimHttpClient({ baseUrl });
+    const guestInviteShim = new HttpChatInviteShim({ http: guestHttp });
+
+    // Before owner accepts, guest polling returns pending
+    expect(
+      await guestInviteShim.pollInvite({
+        replyToken,
+        guestX25519PrivateKey: guestX25519.privateKey,
+      }),
+    ).toEqual({ status: 'pending' });
+
+    // Owner seals & publishes the invite under replyToken
+    const publishedInvite = await ownerInviteShim.publishInvite({
+      replyToken,
+      spaceDid: chatSpaceKey.did,
+      businessName: 'Chat Host Demo',
+      capability: guestCap,
+      guestX25519PublicKey: guestX25519.publicKey,
+      senderDid: ownerSteward.did,
+    });
+    expect(publishedInvite.ok).toBe(true);
+
+    // Guest polls and HPKE-decrypts the invite locally
+    const polledInvite = await guestInviteShim.pollInvite({
+      replyToken,
+      guestX25519PrivateKey: guestX25519.privateKey,
+    });
+    expect(polledInvite.status).toBe('ready');
+    if (polledInvite.status !== 'ready') throw new Error('Expected ready invite');
+    expect(polledInvite.invite.spaceDid).toBe(chatSpaceKey.did);
+    expect(polledInvite.invite.businessName).toBe('Chat Host Demo');
+
+    // 5. Anonymous guest connects with zero bearer token via connectWithCapability
+    const guestRelay = new WebSocketRelaySyncShim({ httpClient: guestHttp });
+    const guestTransport = await guestRelay.connectWithCapability({
+      spaceDid: polledInvite.invite.spaceDid,
+      capability: polledInvite.invite.capability,
+      actor: guestSign,
+    });
+
+    const guestStore = new WillowSpaceStore({
+      spaceDid: chatSpaceKey.did,
+      defaultSigner: guestSign,
+    });
+    await guestStore.sync(guestTransport);
+
+    const guestClient = new SpaceClient({
+      store: guestStore,
+      actor: guestSign,
+      actorX25519: guestX25519,
+    });
+
+    // Guest decrypts owner's welcome message and replies
+    const welcome = await guestClient.getAppJson<{ sender: string; text: string }>(
+      'chat',
+      'msg-1',
+      'private',
+    );
+    expect(welcome).toEqual({ sender: 'Business', text: 'Welcome! How can I help?' });
+
+    await guestClient.putAppJson(
+      'chat',
+      'msg-2',
+      { sender: 'Guest', text: 'Do you have slots tomorrow at 3pm?' },
+      'private',
+    );
+    await guestStore.sync(guestTransport);
+
+    // Owner receives guest's encrypted reply
+    await ownerChatStore.sync(ownerTransport);
+    const reply = await ownerChatClient.getAppJson<{ sender: string; text: string }>(
+      'chat',
+      'msg-2',
+      'private',
+    );
+    expect(reply).toEqual({ sender: 'Guest', text: 'Do you have slots tomorrow at 3pm?' });
+
+    // 6. Live EphemeralChannel typing indicator from Guest -> Owner (zero disk usage)
+    const ownerEphemeral = ownerRelay.createEphemeralChannel(chatSpaceKey.did);
+    const guestEphemeral = guestRelay.createEphemeralChannel(chatSpaceKey.did);
+
+    const receivedTyping = new Promise<{ payload: string; peerDid?: string }>((resolve) => {
+      const unsub = ownerEphemeral.subscribe('typing', (bytes, peerDid) => {
+        unsub();
+        resolve({ payload: bytesToUtf8(bytes), peerDid });
+      });
+    });
+
+    await guestEphemeral.publish('typing', utf8ToBytes(JSON.stringify({ typing: true })));
+    const typingEvent = await receivedTyping;
+    expect(typingEvent.peerDid).toBe(guestSign.did);
+    expect(JSON.parse(typingEvent.payload)).toEqual({ typing: true });
+
+    // 7. Per-chat NVMe cap (12 KB) blocks oversized guest writes
+    await guestClient.putAppJson('chat', 'msg-huge', { blob: 'x'.repeat(20_000) }, 'private');
+    await expect(guestStore.sync(guestTransport)).rejects.toThrow(QuotaExceededError);
+
+    await guestRelay.disconnect();
+
+    // 8. Expired capability must be rejected
+    const expiredCap = issueCapabilityToken({
+      issuer: ownerSteward,
+      audienceDid: guestSign.did,
+      spaceDid: chatSpaceKey.did,
+      caps: [{ with: 'app:chat', can: 'app/read' }],
+      exp: Date.now() - 10_000,
+    });
+    await expect(
+      guestRelay.connectWithCapability({
+        spaceDid: chatSpaceKey.did,
+        capability: expiredCap,
+        actor: guestSign,
+      }),
+    ).rejects.toThrow(/expired/i);
+
+    // 9. Read-only capability rejects sync_push with FORBIDDEN_WRITE
+    const readOnlyCap = issueCapabilityToken({
+      issuer: ownerSteward,
+      audienceDid: guestSign.did,
+      spaceDid: chatSpaceKey.did,
+      caps: [{ with: 'app:chat', can: 'app/read' }],
+      exp: Date.now() + 60_000,
+    });
+    const roTransport = await guestRelay.connectWithCapability({
+      spaceDid: chatSpaceKey.did,
+      capability: readOnlyCap,
+      actor: guestSign,
+    });
+    const roStore = new WillowSpaceStore({ spaceDid: chatSpaceKey.did, defaultSigner: guestSign });
+    await roStore.put('/apps/chat/unauth', utf8ToBytes('{}'), { authorDid: guestSign.did });
+    await expect(roStore.sync(roTransport)).rejects.toThrow(/FORBIDDEN_WRITE/);
+    await guestRelay.disconnect();
+
+    // 10. Revoking guest_did rejects future auth_cap connections
+    await ownerChatClient.revokeDevice({
+      targetDid: guestSign.did,
+      reason: 'chat-closed',
+      remainingRecipients: [
+        { did: ownerSteward.did, x25519PublicKey: ownerStewardX25519.publicKey },
+      ],
+    });
+    await ownerChatStore.sync(ownerTransport);
+    await ownerRelay.disconnect();
+
+    await expect(
+      guestRelay.connectWithCapability({
+        spaceDid: chatSpaceKey.did,
+        capability: guestCap,
+        actor: guestSign,
+      }),
+    ).rejects.toThrow(/revoked/i);
   });
 });

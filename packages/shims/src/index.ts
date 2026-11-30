@@ -12,6 +12,11 @@ export {
   type CustodialIdentityShimOptions,
   type CustodialUnlockCredentials,
 } from './identity/custodial-identity-shim.js';
+export {
+  HttpRootManifestShim,
+  type HttpRootManifestShimOptions,
+  type SyncedRootManifest,
+} from './identity/http-manifest-shim.js';
 export { IndexedDbSeedStorage } from './identity/indexeddb-seed-storage.js';
 export { unwrapMnemonicWithPin, wrapMnemonicWithPin } from './identity/pin-vault.js';
 export {
@@ -44,6 +49,11 @@ export {
 } from './relay/websocket-relay-sync-shim.js';
 
 // Drop-Box & Web Push shim
+export {
+  CHAT_INVITE_SCHEMA_URI,
+  HttpChatInviteShim,
+  type HttpChatInviteShimOptions,
+} from './chat/http-chat-invite-shim.js';
 export {
   type DropBoxAckSigner,
   HttpDropBoxShim,
@@ -78,6 +88,9 @@ export {
   BufferedDropBoxItemSchema,
   buildAuthChallengeMessage,
   buildDropBoxAckMessage,
+  buildWsCapAuthMessage,
+  type ChatInvitePayload,
+  ChatInvitePayloadSchema,
   ClaimHandleRequestSchema,
   CustodyMagicLinkRequestSchema,
   CustodyMagicLinkResponseSchema,
@@ -89,8 +102,12 @@ export {
   DropBoxPullResponseSchema,
   DropBoxSubmitRequestSchema,
   DropBoxSubmitResponseSchema,
+  type GetRootManifestResponse,
+  GetRootManifestResponseSchema,
   type HandleResolutionResponse,
   HandleResolutionResponseSchema,
+  MAX_EPHEMERAL_PAYLOAD_BASE64_CHARS,
+  MAX_ROOT_MANIFEST_CIPHERTEXT_CHARS,
   MediaDeleteRequestSchema,
   MediaUploadCompleteResponseSchema,
   MediaUploadGrantRequestSchema,
@@ -98,13 +115,25 @@ export {
   type PinWrappedVault,
   PinWrappedVaultSchema,
   PlanTierSchema,
+  type PollChatInviteResponse,
+  PollChatInviteResponseSchema,
   PruneRequestSchema,
   PruneResponseSchema,
+  type PublishChatInviteRequest,
+  PublishChatInviteRequestSchema,
+  type PublishChatInviteResponse,
+  PublishChatInviteResponseSchema,
+  type PutRootManifestRequest,
+  PutRootManifestRequestSchema,
+  type PutRootManifestResponse,
+  PutRootManifestResponseSchema,
   QuotaStatusSchema,
   RedeemVoucherRequestSchema,
   type RedeemVoucherResponse,
   RedeemVoucherResponseSchema,
   RegisterSpaceRequestSchema,
+  type RootManifestRecordResponse,
+  RootManifestRecordResponseSchema,
   type SpaceInfo,
   SpaceInfoSchema,
   SpaceListResponseSchema,

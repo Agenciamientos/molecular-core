@@ -20,20 +20,32 @@ export {
   type X25519KeyPair,
 } from './identity/derivation.js';
 export {
+  type DeviceSealedPayload,
+  DeviceSealedPayloadSchema,
+  generateDeviceWrappingKey,
+  sealWithDeviceKey,
+  unsealWithDeviceKey,
+} from './identity/device-keys.js';
+export {
   decodeEd25519DidKey,
   encodeEd25519DidKey,
   isValidEd25519DidKey,
 } from './identity/did-key.js';
 export {
   decryptRootManifest,
-  type DeviceRecordSchema,
+  type DeviceRecord,
+  DeviceRecordSchema,
   type EncryptedRootManifest,
   EncryptedRootManifestSchema,
   encryptRootManifest,
-  type PersonaRecordSchema,
-  type PersonaSpaceRefSchema,
+  type PersonaRecord,
+  PersonaRecordSchema,
+  type PersonaSpaceRef,
+  PersonaSpaceRefSchema,
   type RootManifest,
   RootManifestSchema,
+  type SpaceKind,
+  SpaceKindSchema,
 } from './identity/manifest.js';
 
 // Spec 02 — Spaces, Roles & Capabilities

@@ -83,4 +83,110 @@ describe('SpaceClient (app-neutral substrate)', () => {
     const recoveredNote = await recovered.getAppJson<{ title: string }>('notes', 'secret-1', 'private');
     expect(recoveredNote).toEqual({ title: 'Top Secret Plan' });
   });
+
+  it('authorizes a device_did to read/write private records and revokes it with epoch rotation', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const deviceA = generateEd25519KeyPair();
+    const deviceAX25519 = generateX25519KeyPair();
+    const deviceB = generateEd25519KeyPair();
+    const deviceBX25519 = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    const stewardClient = await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    // Write historical private record in epoch 1
+    await stewardClient.putAppJson('notes', 'epoch1-note', { body: 'Before device A' }, 'private');
+
+    // Authorize device A (receives epoch 2 + historical epoch 1 handoff)
+    const authA = await stewardClient.authorizeDevice({
+      deviceDid: deviceA.did,
+      deviceX25519PublicKey: deviceAX25519.publicKey,
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX25519.publicKey }],
+    });
+    expect(authA.epochId).toBe(2);
+    expect(authA.state.members.get(deviceA.did)?.kind).toBe('device');
+
+    // Device A operates on its own synced WillowSpaceStore with its own device_did (no steward private key)
+    const deviceAStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: deviceA });
+    const [sToA1, sToA2] = createMemoryTransportPair();
+    await Promise.all([store.sync(sToA1), deviceAStore.sync(sToA2)]);
+
+    const deviceAClient = new SpaceClient({
+      store: deviceAStore,
+      actor: deviceA,
+      actorX25519: deviceAX25519,
+      dropboxKeyPair: dropboxKey,
+      preloadedEpochKeys: authA.historicalEpochKeys,
+    });
+
+    // Device A can read epoch 1 historical note and write a new epoch 2 note
+    expect(await deviceAClient.getAppJson('notes', 'epoch1-note', 'private')).toEqual({
+      body: 'Before device A',
+    });
+    await deviceAClient.putAppJson('notes', 'epoch2-note', { body: 'From device A' }, 'private');
+
+    // Sync Device A's write back to Steward
+    const [aToS1, aToS2] = createMemoryTransportPair();
+    await Promise.all([deviceAStore.sync(aToS1), store.sync(aToS2)]);
+    expect(await stewardClient.getAppJson('notes', 'epoch2-note', 'private')).toEqual({
+      body: 'From device A',
+    });
+
+    // Authorize device B as well
+    const authB = await stewardClient.authorizeDevice({
+      deviceDid: deviceB.did,
+      deviceX25519PublicKey: deviceBX25519.publicKey,
+      recipients: [
+        { did: steward.did, x25519PublicKey: stewardX25519.publicKey },
+        { did: deviceA.did, x25519PublicKey: deviceAX25519.publicKey },
+      ],
+    });
+    expect(authB.epochId).toBe(3);
+
+    // Revoke device A -> rotates to epoch 4 excluding device A
+    const revoked = await stewardClient.revokeDevice({
+      targetDid: deviceA.did,
+      reason: 'lost-laptop',
+      remainingRecipients: [
+        { did: steward.did, x25519PublicKey: stewardX25519.publicKey },
+        { did: deviceB.did, x25519PublicKey: deviceBX25519.publicKey },
+      ],
+    });
+    expect(revoked.epochId).toBe(4);
+    expect(revoked.state.revokedDids.has(deviceA.did)).toBe(true);
+
+    // Write post-revocation secret in epoch 4
+    await stewardClient.putAppJson('notes', 'epoch4-note', { body: 'After revocation' }, 'private');
+
+    // Sync epoch 4 to both Device B and revoked Device A
+    const deviceBStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: deviceB });
+    const [sToB1, sToB2] = createMemoryTransportPair();
+    await Promise.all([store.sync(sToB1), deviceBStore.sync(sToB2)]);
+    const [sToA3, sToA4] = createMemoryTransportPair();
+    await Promise.all([store.sync(sToA3), deviceAStore.sync(sToA4)]);
+
+    // Device B can decrypt epoch 4; revoked Device A must fail
+    const deviceBClient = new SpaceClient({
+      store: deviceBStore,
+      actor: deviceB,
+      actorX25519: deviceBX25519,
+      preloadedEpochKeys: authB.historicalEpochKeys,
+    });
+    expect(await deviceBClient.getAppJson('notes', 'epoch4-note', 'private')).toEqual({
+      body: 'After revocation',
+    });
+    await expect(deviceAClient.getAppJson('notes', 'epoch4-note', 'private')).rejects.toThrow(
+      /No wrapped key/,
+    );
+  });
 });

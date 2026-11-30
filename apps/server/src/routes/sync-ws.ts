@@ -1,12 +1,34 @@
-import { fromBase64Url, toBase64Url } from '@molecular/protocol';
-import { WsClientFrameSchema, type WsServerFrame } from '@molecular/shims';
+import {
+  decodeEd25519DidKey,
+  fromBase64Url,
+  toBase64Url,
+  verifyCapabilityChain,
+} from '@molecular/protocol';
+import {
+  buildWsCapAuthMessage,
+  WsClientFrameSchema,
+  type WsServerFrame,
+} from '@molecular/shims';
+import { ed25519 } from '@noble/curves/ed25519';
 import type { FastifyInstance } from 'fastify';
 
-import type { AuthenticatedContext, AuthService } from '../auth/service.js';
+import type { AuthService } from '../auth/service.js';
 import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb } from '../db/control-plane.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
 import { resolveHostContext } from './helpers.js';
+
+const CAP_AUTH_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+interface SpaceSubscription {
+  hostAccountId: string;
+  canWrite: boolean;
+}
+
+interface WsSessionContext {
+  actorDid: string;
+  accountId: string | null;
+}
 
 interface ServerWsSocket {
   readonly readyState: number;
@@ -60,11 +82,11 @@ export function registerSyncWsRoute(
       return;
     }
 
-    let auth: AuthenticatedContext | null = null;
-    const subscribedSpaces = new Set<string>();
+    let session: WsSessionContext | null = null;
+    const subscribedSpaces = new Map<string, SpaceSubscription>();
 
     const cleanup = () => {
-      for (const spaceDid of subscribedSpaces) {
+      for (const spaceDid of subscribedSpaces.keys()) {
         const set = peersBySpace.get(spaceDid);
         if (set) {
           set.delete(socket);
@@ -75,12 +97,12 @@ export function registerSyncWsRoute(
       }
       subscribedSpaces.clear();
 
-      if (auth) {
-        const acctSet = peersByAccount.get(auth.account.id);
+      if (session?.accountId) {
+        const acctSet = peersByAccount.get(session.accountId);
         if (acctSet) {
           acctSet.delete(socket);
           if (acctSet.size === 0) {
-            peersByAccount.delete(auth.account.id);
+            peersByAccount.delete(session.accountId);
           }
         }
       }
@@ -121,7 +143,7 @@ export function registerSyncWsRoute(
 
         const frame = parsed.data;
 
-        // 1. Require authentication BEFORE any space lookup or sync operation
+        // 1a. Account owner authentication (Bearer session token)
         if (frame.type === 'auth') {
           const verified = authService.verifyBearerToken(frame.token);
           if (!verified) {
@@ -142,7 +164,10 @@ export function registerSyncWsRoute(
             const space = controlDb.findSpaceByDid(spaceDid);
             if (space && space.account_id === verified.account.id && space.status === 'active') {
               allowedSpaceDids.push(spaceDid);
-              subscribedSpaces.add(spaceDid);
+              subscribedSpaces.set(spaceDid, {
+                hostAccountId: space.account_id,
+                canWrite: true,
+              });
               let set = peersBySpace.get(spaceDid);
               if (!set) {
                 set = new Set();
@@ -162,7 +187,10 @@ export function registerSyncWsRoute(
             return;
           }
 
-          auth = verified;
+          session = {
+            actorDid: verified.account.auth_did,
+            accountId: verified.account.id,
+          };
           let acctPeers = peersByAccount.get(verified.account.id);
           if (!acctPeers) {
             acctPeers = new Set();
@@ -173,22 +201,194 @@ export function registerSyncWsRoute(
           return;
         }
 
-        if (!auth) {
+        // 1b. Capability-based peer/guest authentication (UCAN + Ed25519 proof of possession)
+        if (frame.type === 'auth_cap') {
+          const nowMs = Date.now();
+          // Security ordering: validate expiration, freshness, and proof BEFORE any Space/DB lookup
+          if (frame.capability.exp !== undefined && nowMs >= frame.capability.exp) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'CAPABILITY_EXPIRED',
+              message: 'Capability token has expired.',
+            });
+            socket.close(1008, 'Capability expired');
+            return;
+          }
+          if (frame.capability.nbf !== undefined && nowMs < frame.capability.nbf) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'CAPABILITY_NOT_YET_VALID',
+              message: 'Capability token is not yet valid.',
+            });
+            socket.close(1008, 'Capability not yet valid');
+            return;
+          }
+          if (Math.abs(nowMs - frame.timestampMs) > CAP_AUTH_CLOCK_SKEW_MS) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'AUTH_TIMESTAMP_EXPIRED',
+              message: 'Capability auth timestamp is outside the allowed clock skew window.',
+            });
+            socket.close(1008, 'Expired timestamp');
+            return;
+          }
+
+          let proofValid = false;
+          try {
+            const audPubKey = decodeEd25519DidKey(frame.capability.aud);
+            const sigBytes = fromBase64Url(frame.proofSignature);
+            const proofMsg = buildWsCapAuthMessage(frame.spaceDid, frame.nonce, frame.timestampMs);
+            proofValid = sigBytes.length === 64 && ed25519.verify(sigBytes, proofMsg, audPubKey);
+          } catch {
+            proofValid = false;
+          }
+          if (!proofValid) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'INVALID_CAPABILITY_PROOF',
+              message: 'Capability proof-of-possession signature verification failed.',
+            });
+            socket.close(1008, 'Invalid capability proof');
+            return;
+          }
+
+          if (controlDb.isBlocked('space_did', frame.spaceDid)) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'SPACE_BLOCKED',
+              message: 'Target Space is unavailable.',
+            });
+            socket.close(1008, 'Space blocked');
+            return;
+          }
+
+          const space = controlDb.findSpaceByDid(frame.spaceDid);
+          if (!space || space.status !== 'active') {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'SPACE_NOT_FOUND',
+              message: 'Target Space is not registered or is inactive.',
+            });
+            socket.close(1008, 'Space not found');
+            return;
+          }
+
+          const state = await spaceStoreManager.loadMaterializedControlState(frame.spaceDid);
+          if (!state) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'SPACE_NOT_INITIALIZED',
+              message: 'Space control log is not yet initialized on this relay.',
+            });
+            socket.close(1008, 'Space not initialized');
+            return;
+          }
+
+          const activeStewards = new Set<string>();
+          for (const [did, member] of state.members.entries()) {
+            if (member.role === 'steward' && !state.revokedDids.has(did)) {
+              activeStewards.add(did);
+            }
+          }
+
+          const capCheck = verifyCapabilityChain(frame.capability, {
+            expectedSpaceDid: frame.spaceDid,
+            trustedRoots: activeStewards,
+            revokedDids: state.revokedDids,
+            nowMs,
+          });
+          if (!capCheck.valid) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'INVALID_CAPABILITY',
+              message: capCheck.reason ?? 'Capability verification failed.',
+            });
+            socket.close(1008, 'Invalid capability');
+            return;
+          }
+
+          const audDid = frame.capability.aud;
+          if (!state.members.has(audDid) || state.revokedDids.has(audDid)) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'MEMBER_NOT_AUTHORIZED',
+              message: 'Capability audience is not an active member of this Space.',
+            });
+            socket.close(1008, 'Member not authorized');
+            return;
+          }
+
+          const canRead = frame.capability.caps.some(
+            (c) => c.can === '*' || c.can === 'app/read' || c.can === 'app/write',
+          );
+          if (!canRead) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'INSUFFICIENT_CAPABILITY',
+              message: 'Capability does not grant Space read access.',
+            });
+            socket.close(1008, 'Insufficient capability');
+            return;
+          }
+
+          const canWrite = frame.capability.caps.some(
+            (c) => c.can === '*' || c.can === 'app/write',
+          );
+
+          subscribedSpaces.set(frame.spaceDid, {
+            hostAccountId: space.account_id,
+            canWrite,
+          });
+          let set = peersBySpace.get(frame.spaceDid);
+          if (!set) {
+            set = new Set();
+            peersBySpace.set(frame.spaceDid, set);
+          }
+          set.add(socket);
+
+          session = {
+            actorDid: audDid,
+            accountId: null,
+          };
+          sendFrame(socket, { type: 'auth_ok', spaceDids: [frame.spaceDid] });
+          return;
+        }
+
+        if (!session) {
           sendFrame(socket, {
             type: 'error',
             code: 'UNAUTHENTICATED',
-            message: 'Send auth frame before syncing.',
+            message: 'Send auth or auth_cap frame before syncing.',
           });
           socket.close(1008, 'Unauthenticated');
           return;
         }
 
-        if (!subscribedSpaces.has(frame.spaceDid)) {
+        const subscription = subscribedSpaces.get(frame.spaceDid);
+        if (!subscription) {
           sendFrame(socket, {
             type: 'error',
             code: 'SPACE_NOT_SUBSCRIBED',
             message: `Space "${frame.spaceDid}" is not subscribed on this connection.`,
           });
+          return;
+        }
+
+        if (frame.type === 'ephemeral') {
+          const peers = peersBySpace.get(frame.spaceDid);
+          if (peers) {
+            for (const peer of peers) {
+              if (peer !== socket) {
+                sendFrame(peer, {
+                  type: 'ephemeral',
+                  spaceDid: frame.spaceDid,
+                  senderDid: session.actorDid,
+                  topic: frame.topic,
+                  payloadBase64: frame.payloadBase64,
+                });
+              }
+            }
+          }
           return;
         }
 
@@ -203,6 +403,15 @@ export function registerSyncWsRoute(
         }
 
         if (frame.type === 'sync_push') {
+          if (!subscription.canWrite) {
+            sendFrame(socket, {
+              type: 'error',
+              code: 'FORBIDDEN_WRITE',
+              message: 'Current capability is read-only for this Space.',
+            });
+            return;
+          }
+
           let archiveBytes: Uint8Array;
           try {
             archiveBytes = fromBase64Url(frame.archiveBase64);
@@ -217,7 +426,7 @@ export function registerSyncWsRoute(
 
           const result = await spaceStoreManager.ingestArchiveWithQuota(
             frame.spaceDid,
-            auth.account.id,
+            subscription.hostAccountId,
             archiveBytes,
           );
 

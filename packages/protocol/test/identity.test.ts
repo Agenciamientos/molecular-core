@@ -14,6 +14,11 @@ import {
   mnemonicToRootSeed,
 } from '../src/identity/derivation.js';
 import {
+  generateDeviceWrappingKey,
+  sealWithDeviceKey,
+  unsealWithDeviceKey,
+} from '../src/identity/device-keys.js';
+import {
   decodeEd25519DidKey,
   encodeEd25519DidKey,
   isValidEd25519DidKey,
@@ -23,7 +28,7 @@ import {
   encryptRootManifest,
   type RootManifest,
 } from '../src/identity/manifest.js';
-import { fromBase64Url, toBase64Url } from '../src/utils/bytes.js';
+import { bytesToUtf8, fromBase64Url, toBase64Url, utf8ToBytes } from '../src/utils/bytes.js';
 
 describe('Spec 01 — Identity & Personas', () => {
   it('encodes and decodes Ed25519 did:key deterministically', async () => {
@@ -128,5 +133,63 @@ describe('Spec 01 — Identity & Personas', () => {
     expect(unpadded.length).toBe(87);
     expect(fromBase64Url(padded)).toEqual(raw65);
     expect(fromBase64Url(unpadded)).toEqual(raw65);
+  });
+
+  it('accepts Phase 1 default-homestead persona IDs and space kinds in RootManifest', async () => {
+    const seed = await mnemonicToRootSeed(createRootMnemonic());
+    const encKey = await deriveRootManifestEncryptionKey(seed);
+    const persona = await derivePersonaKeyPair(seed, '550e8400-e29b-41d4-a716-446655440000');
+    const space = await derivePersonaKeyPair(seed, '6ba7b810-9dad-11d1-80b4-00c04fd430c8');
+
+    const manifest: RootManifest = {
+      version: 1,
+      updatedAt: '2026-11-30T11:30:00.000Z',
+      personas: [
+        {
+          id: 'default-homestead',
+          did: persona.did,
+          label: 'My Homestead',
+          spaces: [
+            {
+              spaceId: 'default',
+              spaceDid: space.did,
+              role: 'steward',
+              kind: 'homestead',
+              label: 'Storefront',
+              joinedAt: '2026-11-30T11:30:00.000Z',
+            },
+          ],
+        },
+      ],
+      devices: [
+        {
+          did: persona.did,
+          label: 'Firefox on Linux',
+          kind: 'local',
+          x25519PubKey: toBase64Url(new Uint8Array(32).fill(7)),
+          addedAt: '2026-11-30T11:30:00.000Z',
+          revokedAt: null,
+        },
+      ],
+    };
+
+    const encrypted = await encryptRootManifest(manifest, encKey);
+    const decrypted = await decryptRootManifest(encrypted, encKey);
+    expect(decrypted).toEqual(manifest);
+  });
+
+  it('seals and unseals local session bytes with a non-extractable WebCrypto device key', async () => {
+    const wrappingKey = await generateDeviceWrappingKey();
+    expect(wrappingKey.extractable).toBe(false);
+
+    const secret = utf8ToBytes(JSON.stringify({ deviceDid: 'did:key:z6MkTest', ok: true }));
+    const sealed = await sealWithDeviceKey(wrappingKey, secret, 'molecular/device-session/v1');
+    const unsealed = await unsealWithDeviceKey(wrappingKey, sealed, 'molecular/device-session/v1');
+    expect(bytesToUtf8(unsealed)).toBe(bytesToUtf8(secret));
+
+    // Wrong AAD must reject decryption
+    await expect(
+      unsealWithDeviceKey(wrappingKey, sealed, 'molecular/device-session/wrong'),
+    ).rejects.toThrow();
   });
 });
