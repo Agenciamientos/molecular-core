@@ -84,13 +84,19 @@ export class CustodialIdentityShim implements IdentityShim {
   /**
    * Requests an email magic link from the helper server.
    */
-  public async requestMagicLink(email: string): Promise<{ sent: true; expiresAt: string }> {
+  public async requestMagicLink(
+    email: string,
+    options?: { locale?: string },
+  ): Promise<{ sent: true; expiresAt: string }> {
     return this.httpClient.requestJson(
       'POST',
       '/api/v1/custody/magic-link',
       CustodyMagicLinkResponseSchema,
       {
-        body: { email },
+        body: {
+          email,
+          ...(options?.locale ? { locale: options.locale } : {}),
+        },
         authenticated: false,
       },
     );

@@ -70,6 +70,12 @@ export const AuthVerifyResponseSchema = z.object({
 
 export const CustodyMagicLinkRequestSchema = z.object({
   email: z.string().trim().toLowerCase().email().max(254),
+  locale: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/)
+    .max(32)
+    .optional(),
 });
 
 export const CustodyMagicLinkResponseSchema = z.object({

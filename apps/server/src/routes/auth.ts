@@ -93,7 +93,13 @@ export function registerAuthRoutes(
         return;
       }
 
-      const res = await authService.requestMagicLink(parsed.data.email);
+      const acceptLang =
+        typeof req.headers['accept-language'] === 'string'
+          ? req.headers['accept-language']
+          : undefined;
+      const res = await authService.requestMagicLink(parsed.data.email, {
+        locale: parsed.data.locale ?? acceptLang,
+      });
       return reply.code(200).send(res);
     },
   );

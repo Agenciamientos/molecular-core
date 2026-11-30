@@ -28,6 +28,7 @@ export interface MagicLinkMessage {
   email: string;
   magicToken: string;
   expiresAt: string;
+  locale?: string;
 }
 
 export interface Mailer {
@@ -164,7 +165,10 @@ export class AuthService {
 
   // --- Custodial / Recovery Shim Auth ---
 
-  public async requestMagicLink(rawEmail: string): Promise<{ sent: true; expiresAt: string }> {
+  public async requestMagicLink(
+    rawEmail: string,
+    options?: { locale?: string },
+  ): Promise<{ sent: true; expiresAt: string }> {
     const email = rawEmail.trim().toLowerCase();
     let account = this.db.findAccountByEmail(email);
 
@@ -209,7 +213,12 @@ export class AuthService {
     const magicToken = randomOpaqueToken(24);
     const expiresAt = new Date(Date.now() + MAGIC_LINK_TTL_MS).toISOString();
     this.db.setMagicLinkToken(account.id, sha256Hex(magicToken), expiresAt);
-    await this.mailer.sendMagicLink({ email, magicToken, expiresAt });
+    await this.mailer.sendMagicLink({
+      email,
+      magicToken,
+      expiresAt,
+      ...(options?.locale ? { locale: options.locale } : {}),
+    });
 
     return { sent: true, expiresAt };
   }
