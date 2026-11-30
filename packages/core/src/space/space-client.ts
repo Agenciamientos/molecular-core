@@ -71,6 +71,27 @@ export interface RevokeDeviceOptions {
   nowIso?: string;
 }
 
+export interface AddMemberOptions {
+  targetDid: string;
+  targetX25519PublicKey: Uint8Array;
+  role: SpaceRole;
+  kind?: 'persona' | 'device' | 'custodial';
+  allowedApps?: string[];
+  /** Existing active recipients who should also receive the rotated epoch key. */
+  recipients: EpochKeyRecipient[];
+  signers?: Ed25519KeyPair[];
+  nowIso?: string;
+}
+
+export interface RevokeMemberOptions {
+  targetDid: string;
+  reason?: string;
+  /** Remaining active recipients (excluding targetDid) who should receive the rotated epoch key. */
+  remainingRecipients: EpochKeyRecipient[];
+  signers?: Ed25519KeyPair[];
+  nowIso?: string;
+}
+
 export interface InitialAppSpec {
   appId: string;
   schemaUri: string;
@@ -421,6 +442,58 @@ export class SpaceClient {
       state: rotated.state,
       epochId: rotated.epochId,
     };
+  }
+
+  /**
+   * Adds or updates a Steward, Member, or Guest in `/_meta/control` and rotates the
+   * Space encryption epoch so the member receives a wrapped key for future private writes.
+   */
+  public async addMember(options: AddMemberOptions): Promise<{
+    state: MaterializedSpaceState;
+    epochId: number;
+  }> {
+    const signers = options.signers ?? [this.actor];
+    const timestamp = options.nowIso ?? new Date().toISOString();
+
+    await this.appendControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        payload: {
+          targetDid: options.targetDid,
+          role: options.role,
+          kind: options.kind ?? 'persona',
+          ...(options.allowedApps && options.allowedApps.length > 0
+            ? { allowedApps: options.allowedApps }
+            : {}),
+        },
+        timestamp,
+      },
+      signers,
+    );
+
+    const mergedRecipients: EpochKeyRecipient[] = [
+      ...options.recipients,
+      { did: options.targetDid, x25519PublicKey: options.targetX25519PublicKey },
+    ];
+    const rotated = await this.rotateEpochKey(mergedRecipients, signers, timestamp);
+    return {
+      state: rotated.state,
+      epochId: rotated.epochId,
+    };
+  }
+
+  /**
+   * Revokes a member in `/_meta/control` and immediately rotates the Space encryption
+   * epoch so future private writes are unreadable to the revoked member.
+   */
+  public async revokeMember(options: RevokeMemberOptions): Promise<{
+    state: MaterializedSpaceState;
+    epochId: number;
+  }> {
+    return this.revokeDevice({
+      ...options,
+      reason: options.reason ?? 'member-revoked',
+    });
   }
 
   public async putAppJson(
