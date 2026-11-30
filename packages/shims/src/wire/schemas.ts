@@ -1,6 +1,9 @@
 import {
   DropBoxEnvelopeSchema,
+  HandleLeaseKindSchema,
   isValidEd25519DidKey,
+  ReservedHandleInfoSchema,
+  SignedHandleLeaseReceiptSchema,
   utf8ToBytes,
 } from '@molecular/protocol';
 import { z } from 'zod';
@@ -133,7 +136,28 @@ export const SpaceInfoSchema = z.object({
   s3UsedBytes: z.number().int().nonnegative(),
   status: z.enum(['active', 'takedown']),
   createdAt: z.string().datetime(),
+  reservedHandle: ReservedHandleInfoSchema.nullable().optional(),
+  handleLease: SignedHandleLeaseReceiptSchema.nullable().optional(),
 });
+export type SpaceInfo = z.infer<typeof SpaceInfoSchema>;
+
+export const SpaceListResponseSchema = z.object({
+  spaces: z.array(SpaceInfoSchema),
+});
+
+export const ClaimHandleRequestSchema = z.object({
+  handle: SubdomainSchema,
+});
+
+export const HandleResolutionResponseSchema = z.object({
+  handle: z.string().min(1),
+  domain: z.string().min(1),
+  available: z.boolean(),
+  status: z.enum(['available', 'unavailable', 'reserved', 'active', 'grace']),
+  kind: HandleLeaseKindSchema.optional(),
+  receipt: SignedHandleLeaseReceiptSchema.nullable().optional(),
+});
+export type HandleResolutionResponse = z.infer<typeof HandleResolutionResponseSchema>;
 
 export const PruneRequestSchema = z.object({
   prefix: z.string().startsWith('/').optional(),

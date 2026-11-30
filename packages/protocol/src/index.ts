@@ -91,6 +91,21 @@ export {
 } from './dropbox/envelope.js';
 export { openDropBoxEnvelope, sealDropBoxEnvelope } from './dropbox/hpke.js';
 export {
+  buildHandleLeaseSigningBytes,
+  type HandleLeaseKind,
+  HandleLeaseKindSchema,
+  type HandleLeaseStatus,
+  HandleLeaseStatusSchema,
+  type ReservedHandleInfo,
+  ReservedHandleInfoSchema,
+  type SignedHandleLeasePayload,
+  SignedHandleLeasePayloadSchema,
+  type SignedHandleLeaseReceipt,
+  SignedHandleLeaseReceiptSchema,
+  signHandleLeaseReceipt,
+  verifyHandleLeaseReceipt,
+} from './storefront/handle-lease.js';
+export {
   BusySlotSchema,
   type DayOfWeek,
   DayOfWeekSchema,

@@ -11,7 +11,9 @@ import type { ShimHttpClient } from '../http/client.js';
 import {
   PruneResponseSchema,
   QuotaStatusSchema,
+  type SpaceInfo,
   SpaceInfoSchema,
+  SpaceListResponseSchema,
   type WsClientFrame,
   WsServerFrameSchema,
 } from '../wire/schemas.js';
@@ -111,13 +113,29 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   public async registerSpace(options: {
     spaceDid: string;
     subdomain?: string;
-  }) {
+  }): Promise<SpaceInfo> {
     return this.httpClient.requestJson('POST', '/api/v1/spaces', SpaceInfoSchema, {
       body: {
         spaceDid: options.spaceDid,
         ...(options.subdomain ? { subdomain: options.subdomain } : {}),
       },
     });
+  }
+
+  public async listSpaces(): Promise<SpaceInfo[]> {
+    const res = await this.httpClient.requestJson('GET', '/api/v1/spaces', SpaceListResponseSchema);
+    return res.spaces;
+  }
+
+  public async claimHandle(spaceDid: string, handle: string): Promise<SpaceInfo> {
+    return this.httpClient.requestJson(
+      'POST',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}/handle`,
+      SpaceInfoSchema,
+      {
+        body: { handle },
+      },
+    );
   }
 
   public async connect(spaceDids: string[]): Promise<SyncTransport> {
