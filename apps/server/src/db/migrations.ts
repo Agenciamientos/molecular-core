@@ -142,6 +142,58 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: '002_handle_leases',
+    sql: `
+      CREATE TABLE IF NOT EXISTS handle_leases (
+        handle TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('pathed_free', 'vanity_subdomain')),
+        status TEXT NOT NULL CHECK (status IN ('reserved', 'active', 'grace', 'released')),
+        owner_account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        owner_did TEXT NOT NULL,
+        target_space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_handle_leases_owner_account ON handle_leases(owner_account_id, status);
+      CREATE INDEX IF NOT EXISTS idx_handle_leases_target_space ON handle_leases(target_space_did, status);
+      CREATE INDEX IF NOT EXISTS idx_handle_leases_expires_at ON handle_leases(expires_at);
+
+      CREATE TABLE IF NOT EXISTS handle_aliases (
+        old_handle TEXT PRIMARY KEY,
+        target_space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_handle_aliases_target_space ON handle_aliases(target_space_did);
+
+      INSERT OR IGNORE INTO handle_leases (
+        handle,
+        kind,
+        status,
+        owner_account_id,
+        owner_did,
+        target_space_did,
+        issued_at,
+        expires_at,
+        updated_at
+      )
+      SELECT
+        s.subdomain,
+        CASE WHEN a.plan_tier = 'free' THEN 'pathed_free' ELSE 'vanity_subdomain' END,
+        'active',
+        s.account_id,
+        a.auth_did,
+        s.space_did,
+        s.created_at,
+        NULL,
+        s.updated_at
+      FROM spaces s
+      JOIN accounts a ON a.id = s.account_id
+      WHERE s.status = 'active' AND s.subdomain IS NOT NULL;
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {

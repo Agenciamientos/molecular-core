@@ -1,15 +1,24 @@
 import crypto from 'node:crypto';
 
-import { PruneRequestSchema, RegisterSpaceRequestSchema } from '@molecular/shims';
+import {
+  ClaimHandleRequestSchema,
+  PruneRequestSchema,
+  RegisterSpaceRequestSchema,
+  SubdomainSchema,
+} from '@molecular/shims';
 import type { FastifyInstance } from 'fastify';
 
 import type { AuthService } from '../auth/service.js';
 import type { ServerConfig } from '../config.js';
 import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
+import { withTransaction } from '../db/sqlite.js';
+import { type HandleRegistrySigner, RESERVED_SUBDOMAINS } from '../handles/registry-signer.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
 
 const LOWERCASE_LETTERS = 'abcdefghijklmnopqrstuvwxyz';
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MAX_ACTIVE_FREE_RESERVATIONS_PER_ACCOUNT = 1;
 
 function randomThreeLetterSuffix(): string {
   let out = '';
@@ -19,14 +28,20 @@ function randomThreeLetterSuffix(): string {
   return out;
 }
 
-function allocateFreeHandle(baseSubdomain: string, controlDb: ControlPlaneDb): string {
+function allocateFreeHandle(
+  baseSubdomain: string,
+  controlDb: ControlPlaneDb,
+  nowIso: string,
+): string {
   const trimmedBase = baseSubdomain.slice(0, 40).replace(/-+$/, '') || 'space';
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 16; attempt++) {
     const candidate = `${trimmedBase}-${randomThreeLetterSuffix()}`;
     if (
       !RESERVED_SUBDOMAINS.has(candidate) &&
       !controlDb.isBlocked('subdomain', candidate) &&
-      !controlDb.findSpaceBySubdomain(candidate)
+      !controlDb.findSpaceBySubdomain(candidate) &&
+      !controlDb.findHandleAlias(candidate) &&
+      !controlDb.findActiveHandleLease(candidate, nowIso)
     ) {
       return candidate;
     }
@@ -34,24 +49,17 @@ function allocateFreeHandle(baseSubdomain: string, controlDb: ControlPlaneDb): s
   throw new Error('Unable to allocate a unique free handle; please try another name.');
 }
 
-const RESERVED_SUBDOMAINS = new Set([
-  'www',
-  'app',
-  'api',
-  'sync',
-  'cdn',
-  'admin',
-  'mail',
-  'smtp',
-  'static',
-  'assets',
-  'status',
-  'docs',
-  'help',
-  'support',
-]);
+function serializeSpace(
+  row: SpaceRow,
+  controlDb: ControlPlaneDb,
+  handleRegistrySigner: HandleRegistrySigner,
+  nowIso: string,
+) {
+  const reservedLease = controlDb.findReservedVanityLeaseForSpace(row.space_did, nowIso);
+  const activeLease = row.subdomain
+    ? controlDb.findActiveHandleLease(row.subdomain, nowIso)
+    : null;
 
-function serializeSpace(row: SpaceRow) {
   return {
     spaceDid: row.space_did,
     accountId: row.account_id,
@@ -61,6 +69,14 @@ function serializeSpace(row: SpaceRow) {
     s3UsedBytes: row.s3_used_bytes,
     status: row.status,
     createdAt: row.created_at,
+    reservedHandle:
+      reservedLease && reservedLease.expires_at
+        ? { handle: reservedLease.handle, expiresAt: reservedLease.expires_at }
+        : null,
+    handleLease:
+      activeLease && activeLease.status !== 'released'
+        ? handleRegistrySigner.signLease(activeLease)
+        : null,
   };
 }
 
@@ -71,9 +87,12 @@ export function registerSpaceRoutes(
     controlDb: ControlPlaneDb;
     authService: AuthService;
     spaceStoreManager: SpaceStoreManager;
+    handleRegistrySigner: HandleRegistrySigner;
+    now?: () => number;
   },
 ): void {
-  const { config, controlDb, authService, spaceStoreManager } = deps;
+  const { config, controlDb, authService, spaceStoreManager, handleRegistrySigner } = deps;
+  const nowMs = deps.now ?? (() => Date.now());
 
   app.get('/api/v1/account/quota', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
@@ -92,7 +111,10 @@ export function registerSpaceRoutes(
     const auth = requireAuth(req, reply, authService);
     if (!auth) return;
 
-    const spaces = controlDb.listSpacesByAccount(auth.account.id).map(serializeSpace);
+    const nowIso = new Date(nowMs()).toISOString();
+    const spaces = controlDb
+      .listSpacesByAccount(auth.account.id)
+      .map((row) => serializeSpace(row, controlDb, handleRegistrySigner, nowIso));
     return reply.code(200).send({ spaces });
   });
 
@@ -108,6 +130,8 @@ export function registerSpaceRoutes(
     }
 
     const { spaceDid, subdomain } = parsed.data;
+    const currentMs = nowMs();
+    const nowIso = new Date(currentMs).toISOString();
 
     if (controlDb.isBlocked('space_did', spaceDid)) {
       return reply.code(403).send({
@@ -124,40 +148,255 @@ export function registerSpaceRoutes(
           message: 'Space is already registered to another account.',
         });
       }
-      return reply.code(200).send(serializeSpace(existingSpace));
+      return reply
+        .code(200)
+        .send(serializeSpace(existingSpace, controlDb, handleRegistrySigner, nowIso));
     }
 
-    let resolvedSubdomain: string | null = null;
-    if (subdomain) {
-      if (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain)) {
+    if (subdomain && (RESERVED_SUBDOMAINS.has(subdomain) || controlDb.isBlocked('subdomain', subdomain))) {
+      return reply.code(409).send({
+        code: 'SUBDOMAIN_UNAVAILABLE',
+        message: `Subdomain "${subdomain}" is reserved or unavailable.`,
+      });
+    }
+
+    try {
+      const created = withTransaction(controlDb.db, () => {
+        let resolvedSubdomain: string | null = null;
+        let shouldReserveVanity = false;
+
+        if (subdomain) {
+          if (auth.account.plan_tier === 'free') {
+            // Free accounts receive a random 3-letter suffix on pathed URLs (`sites.<domain>/@handle-xyz`)
+            // and automatically receive a 30-day soft reservation on the clean vanity handle if available.
+            resolvedSubdomain = allocateFreeHandle(subdomain, controlDb, nowIso);
+            const canReserveClean =
+              config.handleReservationDays > 0 &&
+              !controlDb.findSpaceBySubdomain(subdomain) &&
+              !controlDb.findHandleAlias(subdomain) &&
+              !controlDb.findActiveHandleLease(subdomain, nowIso) &&
+              controlDb.countActiveReservationsForAccount(auth.account.id, nowIso) <
+                MAX_ACTIVE_FREE_RESERVATIONS_PER_ACCOUNT;
+            shouldReserveVanity = canReserveClean;
+          } else {
+            const existingSub = controlDb.findSpaceBySubdomain(subdomain);
+            if (existingSub && existingSub.space_did !== spaceDid) {
+              const err = new Error(`Subdomain "${subdomain}" is already claimed.`) as Error & {
+                code?: string;
+              };
+              err.code = 'SUBDOMAIN_TAKEN';
+              throw err;
+            }
+            const existingAlias = controlDb.findHandleAlias(subdomain);
+            if (existingAlias && existingAlias.target_space_did !== spaceDid) {
+              const err = new Error(`Subdomain "${subdomain}" is already claimed.`) as Error & {
+                code?: string;
+              };
+              err.code = 'SUBDOMAIN_TAKEN';
+              throw err;
+            }
+            const activeLease = controlDb.findActiveHandleLease(subdomain, nowIso);
+            if (activeLease && activeLease.owner_account_id !== auth.account.id) {
+              const err = new Error(
+                activeLease.status === 'reserved'
+                  ? `Handle "${subdomain}" is currently reserved until ${activeLease.expires_at ?? 'expiry'}.`
+                  : `Subdomain "${subdomain}" is already claimed.`,
+              ) as Error & { code?: string; reservedUntil?: string | null };
+              err.code = activeLease.status === 'reserved' ? 'HANDLE_RESERVED' : 'SUBDOMAIN_TAKEN';
+              err.reservedUntil = activeLease.expires_at;
+              throw err;
+            }
+            resolvedSubdomain = subdomain;
+          }
+        }
+
+        const space = controlDb.registerSpace({
+          spaceDid,
+          accountId: auth.account.id,
+          subdomain: resolvedSubdomain,
+        });
+
+        if (resolvedSubdomain) {
+          controlDb.upsertHandleLease({
+            handle: resolvedSubdomain,
+            kind: auth.account.plan_tier === 'free' ? 'pathed_free' : 'vanity_subdomain',
+            status: 'active',
+            ownerAccountId: auth.account.id,
+            ownerDid: auth.account.auth_did,
+            targetSpaceDid: space.space_did,
+            expiresAt: null,
+            nowIso,
+          });
+        }
+
+        if (subdomain && shouldReserveVanity) {
+          const expiresAt = new Date(
+            currentMs + config.handleReservationDays * MS_PER_DAY,
+          ).toISOString();
+          controlDb.upsertHandleLease({
+            handle: subdomain,
+            kind: 'vanity_subdomain',
+            status: 'reserved',
+            ownerAccountId: auth.account.id,
+            ownerDid: auth.account.auth_did,
+            targetSpaceDid: space.space_did,
+            expiresAt,
+            nowIso,
+          });
+        }
+
+        return space;
+      });
+
+      return reply
+        .code(201)
+        .send(serializeSpace(created, controlDb, handleRegistrySigner, nowIso));
+    } catch (err) {
+      const coded = err as Error & { code?: string; reservedUntil?: string | null };
+      if (coded.code === 'HANDLE_RESERVED') {
         return reply.code(409).send({
-          code: 'SUBDOMAIN_UNAVAILABLE',
-          message: `Subdomain "${subdomain}" is reserved or unavailable.`,
+          code: 'HANDLE_RESERVED',
+          message: coded.message,
+          reservedUntil: coded.reservedUntil ?? null,
+        });
+      }
+      if (coded.code === 'SUBDOMAIN_TAKEN') {
+        return reply.code(409).send({
+          code: 'SUBDOMAIN_TAKEN',
+          message: coded.message,
+        });
+      }
+      throw err;
+    }
+  });
+
+  app.post<{ Params: { spaceDid: string } }>(
+    '/api/v1/spaces/:spaceDid/handle',
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      const parsed = ClaimHandleRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+
+      const spaceDid = decodeURIComponent(req.params.spaceDid);
+      const targetHandle = parsed.data.handle;
+      const nowIso = new Date(nowMs()).toISOString();
+
+      const space = controlDb.findSpaceByDid(spaceDid);
+      if (!space || space.account_id !== auth.account.id || space.status !== 'active') {
+        return reply.code(404).send({
+          code: 'SPACE_NOT_FOUND',
+          message: 'Space not found for this account.',
         });
       }
 
       if (auth.account.plan_tier === 'free') {
-        // Free accounts receive a random 3-letter suffix and pathed URL (`sites.<domain>/@handle-xyz`);
-        // clean vanity handles & dedicated subdomains require Starter or Pro.
-        resolvedSubdomain = allocateFreeHandle(subdomain, controlDb);
-      } else {
-        const existingSub = controlDb.findSpaceBySubdomain(subdomain);
-        if (existingSub && existingSub.space_did !== spaceDid) {
+        return reply.code(403).send({
+          code: 'PAID_PLAN_REQUIRED',
+          message: 'Claiming a dedicated vanity subdomain requires a Starter or Pro plan.',
+        });
+      }
+
+      if (
+        RESERVED_SUBDOMAINS.has(targetHandle) ||
+        controlDb.isBlocked('subdomain', targetHandle)
+      ) {
+        return reply.code(409).send({
+          code: 'SUBDOMAIN_UNAVAILABLE',
+          message: `Subdomain "${targetHandle}" is reserved or unavailable.`,
+        });
+      }
+
+      try {
+        const result = controlDb.claimVanityHandleForSpace({
+          spaceDid,
+          accountId: auth.account.id,
+          ownerDid: auth.account.auth_did,
+          newHandle: targetHandle,
+          nowIso,
+        });
+        return reply
+          .code(200)
+          .send(serializeSpace(result.space, controlDb, handleRegistrySigner, nowIso));
+      } catch (err) {
+        const coded = err as Error & { code?: string; reservedUntil?: string | null };
+        if (coded.code === 'HANDLE_RESERVED') {
           return reply.code(409).send({
-            code: 'SUBDOMAIN_TAKEN',
-            message: `Subdomain "${subdomain}" is already claimed.`,
+            code: 'HANDLE_RESERVED',
+            message: coded.message,
+            reservedUntil: coded.reservedUntil ?? null,
           });
         }
-        resolvedSubdomain = subdomain;
+        if (coded.code === 'SUBDOMAIN_TAKEN') {
+          return reply.code(409).send({
+            code: 'SUBDOMAIN_TAKEN',
+            message: coded.message,
+          });
+        }
+        if (coded.code === 'SPACE_NOT_FOUND') {
+          return reply.code(404).send({
+            code: 'SPACE_NOT_FOUND',
+            message: coded.message,
+          });
+        }
+        throw err;
       }
+    },
+  );
+
+  app.get<{ Params: { handle: string } }>('/api/v1/handles/:handle', async (req, reply) => {
+    if (!assertCoreHost(req, reply, config, controlDb)) return;
+
+    const parsed = SubdomainSchema.safeParse(req.params.handle);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
     }
 
-    const created = controlDb.registerSpace({
-      spaceDid,
-      accountId: auth.account.id,
-      subdomain: resolvedSubdomain,
+    const handle = parsed.data;
+    const nowIso = new Date(nowMs()).toISOString();
+
+    if (RESERVED_SUBDOMAINS.has(handle) || controlDb.isBlocked('subdomain', handle)) {
+      return reply.code(200).send({
+        handle,
+        domain: config.storefrontDomain,
+        available: false,
+        status: 'unavailable',
+      });
+    }
+
+    const activeLease = controlDb.findActiveHandleLease(handle, nowIso);
+    if (activeLease && activeLease.status !== 'released') {
+      return reply.code(200).send({
+        handle,
+        domain: config.storefrontDomain,
+        available: false,
+        status: activeLease.status,
+        kind: activeLease.kind,
+        receipt: handleRegistrySigner.signLease(activeLease),
+      });
+    }
+
+    if (controlDb.findSpaceBySubdomain(handle) || controlDb.findHandleAlias(handle)) {
+      return reply.code(200).send({
+        handle,
+        domain: config.storefrontDomain,
+        available: false,
+        status: 'unavailable',
+      });
+    }
+
+    return reply.code(200).send({
+      handle,
+      domain: config.storefrontDomain,
+      available: true,
+      status: 'available',
     });
-    return reply.code(201).send(serializeSpace(created));
   });
 
   app.post<{ Params: { spaceDid: string } }>(

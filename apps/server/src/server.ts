@@ -19,6 +19,7 @@ import {
   createBotChallengeVerifier,
 } from './dropbox/bot-challenge.js';
 import { type PushSender, WebPushSender } from './dropbox/push.js';
+import { HandleRegistrySigner } from './handles/registry-signer.js';
 import {
   LocalDiskObjectStorageAdapter,
   type ObjectStorageAdapter,
@@ -42,6 +43,8 @@ export interface CreateMolecularServerOptions {
   logger?: boolean;
   /** Optional clock override for deterministic admin session expiration tests. */
   adminNow?: () => number;
+  /** Optional clock override for deterministic handle reservation/lease tests. */
+  now?: () => number;
 }
 
 export interface MolecularServerInstance {
@@ -54,6 +57,7 @@ export interface MolecularServerInstance {
   readonly controlDb: ControlPlaneDb;
   readonly spaceStoreManager: SpaceStoreManager;
   readonly authService: AuthService;
+  readonly handleRegistrySigner: HandleRegistrySigner;
   readonly mailer: Mailer;
   readonly pushSender: PushSender;
   readonly objectStorage: ObjectStorageAdapter;
@@ -87,6 +91,7 @@ export async function createMolecularServer(
         })
       : new MemoryMailer());
   const authService = new AuthService({ db: controlDb, config, mailer });
+  const handleRegistrySigner = new HandleRegistrySigner(config.vaultKek, config.storefrontDomain);
   const pushSender = options.pushSender ?? new WebPushSender(config.vapid);
   const objectStorage =
     options.objectStorage ??
@@ -168,7 +173,14 @@ export async function createMolecularServer(
   app.get('/healthz', async () => ({ status: 'ok' }));
 
   registerAuthRoutes(app, { config, controlDb, authService, mailer });
-  registerSpaceRoutes(app, { config, controlDb, authService, spaceStoreManager });
+  registerSpaceRoutes(app, {
+    config,
+    controlDb,
+    authService,
+    spaceStoreManager,
+    handleRegistrySigner,
+    now: options.now,
+  });
   const syncWsController = registerSyncWsRoute(app, {
     config,
     controlDb,
@@ -184,7 +196,13 @@ export async function createMolecularServer(
     pushSender,
   });
   registerMediaRoutes(app, { config, controlDb, authService, objectStorage });
-  registerStorefrontRoutes(app, { config, controlDb, spaceStoreManager });
+  registerStorefrontRoutes(app, {
+    config,
+    controlDb,
+    spaceStoreManager,
+    handleRegistrySigner,
+    now: options.now,
+  });
 
   const backupService = config.backup
     ? new BackupService({
@@ -200,6 +218,7 @@ export async function createMolecularServer(
     controlDb,
     spaceStoreManager,
     objectStorage,
+    handleRegistrySigner,
     syncWsController,
     backupService,
   });
@@ -233,6 +252,7 @@ export async function createMolecularServer(
     controlDb,
     spaceStoreManager,
     authService,
+    handleRegistrySigner,
     mailer,
     pushSender,
     objectStorage,

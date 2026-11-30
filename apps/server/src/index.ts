@@ -60,6 +60,7 @@ export {
   S3BackupStorageAdapter,
   type StoredBackupObject,
 } from './backup/storage.js';
+export { HandleRegistrySigner, RESERVED_SUBDOMAINS } from './handles/registry-signer.js';
 export { type AdminCliRuntimeOptions, runAdminCli } from './cli.js';
 export {
   type AdminConfig,
@@ -70,6 +71,7 @@ export {
   DEFAULT_BACKUP_RETENTION_COUNT,
   DEFAULT_FREE_NVME_BYTES,
   DEFAULT_FREE_S3_BYTES,
+  DEFAULT_HANDLE_RESERVATION_DAYS,
   DEFAULT_MAX_RAW_MEDIA_BYTES,
   loadBackupConfigFromEnv,
   loadServerConfigFromEnv,

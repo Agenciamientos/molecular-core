@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
-import type { PlanTier, QuotaStatus } from '@molecular/protocol';
+import type {
+  HandleLeaseKind,
+  HandleLeaseStatus,
+  PlanTier,
+  QuotaStatus,
+} from '@molecular/protocol';
 
 import { runControlPlaneMigrations } from './migrations.js';
 import { openSqliteDatabase, vacuumSqliteInto, withTransaction } from './sqlite.js';
@@ -28,6 +33,24 @@ export interface SpaceRow {
   status: 'active' | 'takedown';
   created_at: string;
   updated_at: string;
+}
+
+export interface HandleLeaseRow {
+  handle: string;
+  kind: HandleLeaseKind;
+  status: HandleLeaseStatus;
+  owner_account_id: string;
+  owner_did: string;
+  target_space_did: string;
+  issued_at: string;
+  expires_at: string | null;
+  updated_at: string;
+}
+
+export interface HandleAliasRow {
+  old_handle: string;
+  target_space_did: string;
+  created_at: string;
 }
 
 export interface AuthChallengeRow {
@@ -446,11 +469,250 @@ export class ControlPlaneDb {
   }
 
   public unmapSpaceDomains(spaceDid: string): void {
+    const now = new Date().toISOString();
+    withTransaction(this.db, () => {
+      this.db
+        .prepare(
+          'UPDATE spaces SET subdomain = NULL, custom_domain = NULL, updated_at = ? WHERE space_did = ?',
+        )
+        .run(now, spaceDid);
+      this.db
+        .prepare(
+          "UPDATE handle_leases SET status = 'released', updated_at = ? WHERE target_space_did = ? AND status != 'released'",
+        )
+        .run(now, spaceDid);
+      this.db.prepare('DELETE FROM handle_aliases WHERE target_space_did = ?').run(spaceDid);
+    });
+  }
+
+  // --- Handle Leases & Redirect Aliases (ENS-style Subdomain Registry) ---
+
+  public findHandleLease(handle: string): HandleLeaseRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM handle_leases WHERE handle = ?')
+      .get(handle.toLowerCase()) as HandleLeaseRow | undefined;
+    return row ?? null;
+  }
+
+  public findActiveHandleLease(
+    handle: string,
+    nowIso: string = new Date().toISOString(),
+  ): HandleLeaseRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM handle_leases
+         WHERE handle = ?
+           AND status IN ('reserved', 'active', 'grace')
+           AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .get(handle.toLowerCase(), nowIso) as HandleLeaseRow | undefined;
+    return row ?? null;
+  }
+
+  public findReservedVanityLeaseForSpace(
+    spaceDid: string,
+    nowIso: string = new Date().toISOString(),
+  ): HandleLeaseRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM handle_leases
+         WHERE target_space_did = ?
+           AND kind = 'vanity_subdomain'
+           AND status = 'reserved'
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY issued_at DESC
+         LIMIT 1`,
+      )
+      .get(spaceDid, nowIso) as HandleLeaseRow | undefined;
+    return row ?? null;
+  }
+
+  public countActiveReservationsForAccount(
+    accountId: string,
+    nowIso: string = new Date().toISOString(),
+  ): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM handle_leases
+         WHERE owner_account_id = ?
+           AND status = 'reserved'
+           AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .get(accountId, nowIso) as { count: number };
+    return Number(row.count);
+  }
+
+  public listHandleLeasesBySpace(
+    spaceDid: string,
+    nowIso: string = new Date().toISOString(),
+  ): HandleLeaseRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM handle_leases
+         WHERE target_space_did = ?
+           AND status IN ('reserved', 'active', 'grace')
+           AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY issued_at DESC`,
+      )
+      .all(spaceDid, nowIso) as unknown as HandleLeaseRow[];
+  }
+
+  public upsertHandleLease(input: {
+    handle: string;
+    kind: HandleLeaseKind;
+    status: Exclude<HandleLeaseStatus, 'released'>;
+    ownerAccountId: string;
+    ownerDid: string;
+    targetSpaceDid: string;
+    expiresAt: string | null;
+    nowIso?: string;
+  }): HandleLeaseRow {
+    const normalized = input.handle.toLowerCase();
+    const now = input.nowIso ?? new Date().toISOString();
     this.db
       .prepare(
-        'UPDATE spaces SET subdomain = NULL, custom_domain = NULL, updated_at = ? WHERE space_did = ?',
+        `INSERT INTO handle_leases (
+           handle, kind, status, owner_account_id, owner_did, target_space_did, issued_at, expires_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET
+           kind = excluded.kind,
+           status = excluded.status,
+           owner_account_id = excluded.owner_account_id,
+           owner_did = excluded.owner_did,
+           target_space_did = excluded.target_space_did,
+           issued_at = excluded.issued_at,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at`,
       )
-      .run(new Date().toISOString(), spaceDid);
+      .run(
+        normalized,
+        input.kind,
+        input.status,
+        input.ownerAccountId,
+        input.ownerDid,
+        input.targetSpaceDid,
+        now,
+        input.expiresAt,
+        now,
+      );
+    return this.findHandleLease(normalized)!;
+  }
+
+  public findHandleAlias(oldHandle: string): HandleAliasRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM handle_aliases WHERE old_handle = ?')
+      .get(oldHandle.toLowerCase()) as HandleAliasRow | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Atomically transitions a Space to a claimed paid vanity handle (`<handle>.sites.<domain>`).
+   * - Preserves the space's previous handle (e.g. `cedar-kpm`) in `handle_aliases` so shared links 301-redirect.
+   * - Releases any superseded reservation held by the space if it claims a different handle.
+   * - Throws a structured error code (`HANDLE_RESERVED` | `SUBDOMAIN_TAKEN` | `SPACE_NOT_FOUND`) on conflict.
+   */
+  public claimVanityHandleForSpace(options: {
+    spaceDid: string;
+    accountId: string;
+    ownerDid: string;
+    newHandle: string;
+    expiresAt?: string | null;
+    nowIso?: string;
+  }): { space: SpaceRow; previousHandle: string | null; lease: HandleLeaseRow } {
+    const normalized = options.newHandle.toLowerCase();
+    const now = options.nowIso ?? new Date().toISOString();
+
+    return withTransaction(this.db, () => {
+      const space = this.findSpaceByDid(options.spaceDid);
+      if (!space || space.status !== 'active' || space.account_id !== options.accountId) {
+        const err = new Error('Active Space not found for this account.') as Error & {
+          code?: string;
+        };
+        err.code = 'SPACE_NOT_FOUND';
+        throw err;
+      }
+
+      const existingSub = this.findSpaceBySubdomain(normalized);
+      if (existingSub && existingSub.space_did !== space.space_did) {
+        const err = new Error(`Handle "${normalized}" is already claimed.`) as Error & {
+          code?: string;
+        };
+        err.code = 'SUBDOMAIN_TAKEN';
+        throw err;
+      }
+
+      const existingAlias = this.findHandleAlias(normalized);
+      if (existingAlias && existingAlias.target_space_did !== space.space_did) {
+        const err = new Error(`Handle "${normalized}" is reserved as an active redirect alias.`) as Error & {
+          code?: string;
+        };
+        err.code = 'SUBDOMAIN_TAKEN';
+        throw err;
+      }
+
+      const activeLease = this.findActiveHandleLease(normalized, now);
+      if (activeLease && activeLease.owner_account_id !== options.accountId) {
+        const err = new Error(
+          activeLease.status === 'reserved'
+            ? `Handle "${normalized}" is currently reserved until ${activeLease.expires_at ?? 'expiry'}.`
+            : `Handle "${normalized}" is already claimed.`,
+        ) as Error & { code?: string; reservedUntil?: string | null };
+        err.code = activeLease.status === 'reserved' ? 'HANDLE_RESERVED' : 'SUBDOMAIN_TAKEN';
+        err.reservedUntil = activeLease.expires_at;
+        throw err;
+      }
+
+      const previousHandle = space.subdomain;
+
+      // Remove any old alias pointing to this exact newHandle for this space (re-claiming own old handle)
+      this.db.prepare('DELETE FROM handle_aliases WHERE old_handle = ?').run(normalized);
+
+      // Preserve the previous handle as a 301 redirect alias and release its old lease row
+      if (previousHandle && previousHandle !== normalized) {
+        this.db
+          .prepare(
+            `INSERT INTO handle_aliases (old_handle, target_space_did, created_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(old_handle) DO UPDATE SET target_space_did = excluded.target_space_did`,
+          )
+          .run(previousHandle, space.space_did, now);
+        this.db
+          .prepare(
+            "UPDATE handle_leases SET status = 'released', updated_at = ? WHERE handle = ? AND target_space_did = ?",
+          )
+          .run(now, previousHandle, space.space_did);
+      }
+
+      // Release any other active reservations tied to this space (e.g. reserved "cedar", chose "cedar-studio")
+      this.db
+        .prepare(
+          `UPDATE handle_leases
+           SET status = 'released', updated_at = ?
+           WHERE target_space_did = ? AND status = 'reserved' AND handle != ?`,
+        )
+        .run(now, space.space_did, normalized);
+
+      this.db
+        .prepare('UPDATE spaces SET subdomain = ?, updated_at = ? WHERE space_did = ?')
+        .run(normalized, now, space.space_did);
+
+      const lease = this.upsertHandleLease({
+        handle: normalized,
+        kind: 'vanity_subdomain',
+        status: 'active',
+        ownerAccountId: options.accountId,
+        ownerDid: options.ownerDid,
+        targetSpaceDid: space.space_did,
+        expiresAt: options.expiresAt ?? null,
+        nowIso: now,
+      });
+
+      return {
+        space: this.findSpaceByDid(space.space_did)!,
+        previousHandle,
+        lease,
+      };
+    });
   }
 
   // --- Auth Challenges & Sessions ---
@@ -973,6 +1235,7 @@ export class ControlPlaneDb {
     sessions: number;
     inboxItems: number;
     mediaGrants: number;
+    handleLeases: number;
   } {
     const challenges = Number(
       this.db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').run(nowIso).changes,
@@ -986,6 +1249,15 @@ export class ControlPlaneDb {
     const mediaGrants = Number(
       this.db.prepare('DELETE FROM media_upload_grants WHERE expires_at <= ?').run(nowIso).changes,
     );
-    return { challenges, sessions, inboxItems, mediaGrants };
+    const handleLeases = Number(
+      this.db
+        .prepare(
+          `UPDATE handle_leases
+           SET status = 'released', updated_at = ?
+           WHERE status IN ('reserved', 'grace') AND expires_at IS NOT NULL AND expires_at <= ?`,
+        )
+        .run(nowIso, nowIso).changes,
+    );
+    return { challenges, sessions, inboxItems, mediaGrants, handleLeases };
   }
 }

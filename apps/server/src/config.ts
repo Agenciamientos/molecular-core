@@ -80,6 +80,8 @@ export interface ServerConfig {
   dropboxTtlDays: number;
   maxPendingDropBoxPerSpace: number;
   sessionTtlSeconds: number;
+  /** Number of days a Free account's requested clean vanity handle is soft-reserved before opening to others (default 30). */
+  handleReservationDays: number;
   allowDevHostHeader: boolean;
   /** Enables local development convenience routes (/api/v1/dev/last-magic-link, /preview/:subdomain). Default false. */
   enableDevHelpers: boolean;
@@ -101,6 +103,7 @@ export const DEFAULT_MAX_RAW_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MB raw input be
 export const DEFAULT_ADMIN_SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 export const MIN_ADMIN_TOKEN_LENGTH = 16;
 export const DEFAULT_BACKUP_RETENTION_COUNT = 14;
+export const DEFAULT_HANDLE_RESERVATION_DAYS = 30;
 
 export const PLAN_TIER_PRESETS: Record<
   PlanTier,
@@ -190,6 +193,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     dropboxTtlDays: overrides.dropboxTtlDays ?? 14,
     maxPendingDropBoxPerSpace: overrides.maxPendingDropBoxPerSpace ?? 200,
     sessionTtlSeconds: overrides.sessionTtlSeconds ?? 60 * 60 * 24 * 7,
+    handleReservationDays: overrides.handleReservationDays ?? DEFAULT_HANDLE_RESERVATION_DAYS,
     allowDevHostHeader: overrides.allowDevHostHeader ?? false,
     enableDevHelpers: overrides.enableDevHelpers ?? false,
     allowEncryptedBlobUploads: overrides.allowEncryptedBlobUploads ?? false,
@@ -345,6 +349,14 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
       ? `${publicBaseUrl.replace(/\/+$/, '')}/media`
       : undefined);
 
+  const parsedReservationDays = env.MOLECULAR_HANDLE_RESERVATION_DAYS
+    ? Number.parseFloat(env.MOLECULAR_HANDLE_RESERVATION_DAYS)
+    : DEFAULT_HANDLE_RESERVATION_DAYS;
+  const handleReservationDays =
+    Number.isFinite(parsedReservationDays) && parsedReservationDays >= 0
+      ? parsedReservationDays
+      : DEFAULT_HANDLE_RESERVATION_DAYS;
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port,
@@ -355,6 +367,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     dataDir,
     vaultKek,
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',
+    handleReservationDays,
     allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || enableDevHelpers,
     enableDevHelpers,
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
