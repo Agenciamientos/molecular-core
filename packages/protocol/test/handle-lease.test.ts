@@ -20,7 +20,7 @@ describe('Signed Handle Lease Receipts', () => {
       {
         version: 1,
         handle: 'cedar',
-        domain: 'sites.pubmol.online',
+        domain: 'sites.molpub.online',
         kind: 'vanity_subdomain',
         status: 'reserved',
         ownerDid: ownerKey.did,

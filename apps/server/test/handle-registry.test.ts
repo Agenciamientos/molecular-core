@@ -57,7 +57,7 @@ async function startClockedServer(getNow: () => number): Promise<{
       allowDevHostHeader: true,
       enableDevHelpers: true,
       handleReservationDays: 30,
-      abuseContactEmail: 'abuse@pubmol.online',
+      abuseContactEmail: 'abuse@molpub.online',
       botChallenge: { mode: 'none', powDifficulty: 1 },
       admin: {
         host: '127.0.0.1',
@@ -290,7 +290,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     expect(liveHtml).toContain('property="og:title" content="Cedar Studio"');
     expect(liveHtml).toContain('property="og:url" content="http://cedar.sites.localhost/"');
     expect(liveHtml).toContain('name="twitter:card"');
-    expect(liveHtml).toContain('mailto:abuse@pubmol.online');
+    expect(liveHtml).toContain('mailto:abuse@molpub.online');
 
     const paidProofRes = await fetch(`${baseUrl}/.well-known/handle-proof.json`, {
       headers: { 'x-molecular-host': 'cedar.sites.localhost' },

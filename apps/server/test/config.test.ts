@@ -73,14 +73,14 @@ describe('ServerConfig KEK persistence & production fail-fast', () => {
     const cfg = loadServerConfigFromEnv({
       MOLECULAR_DATA_DIR: dir,
       MOLECULAR_VAULT_KEK: kek,
-      MOLECULAR_CORE_DOMAIN: 'app.pubmol.online',
-      MOLECULAR_STOREFRONT_DOMAIN: 'sites.pubmol.online',
-      MOLECULAR_PUBLIC_BASE_URL: 'https://app.pubmol.online',
+      MOLECULAR_CORE_DOMAIN: 'app.molpub.online',
+      MOLECULAR_STOREFRONT_DOMAIN: 'sites.molpub.online',
+      MOLECULAR_PUBLIC_BASE_URL: 'https://app.molpub.online',
       MOLECULAR_RESEND_API_KEY: 're_test_12345',
-      MOLECULAR_MAIL_FROM: 'Molecular <auth@pubmol.online>',
+      MOLECULAR_MAIL_FROM: 'Molecular <auth@molpub.online>',
       MOLECULAR_S3_ENDPOINT: 'https://nyc3.digitaloceanspaces.com',
       MOLECULAR_S3_REGION: 'nyc3',
-      MOLECULAR_S3_BUCKET: 'pubmol-media',
+      MOLECULAR_S3_BUCKET: 'molpub-media',
       MOLECULAR_S3_ACCESS_KEY_ID: 'do-key',
       MOLECULAR_S3_SECRET_ACCESS_KEY: 'do-secret',
       MOLECULAR_S3_ACL: 'public-read',
@@ -89,7 +89,7 @@ describe('ServerConfig KEK persistence & production fail-fast', () => {
     expect(cfg.mailer).toEqual({
       provider: 'resend',
       apiKey: 're_test_12345',
-      from: 'Molecular <auth@pubmol.online>',
+      from: 'Molecular <auth@molpub.online>',
     });
     expect(cfg.s3?.acl).toBe('public-read');
     expect(cfg.s3?.forcePathStyle).toBe(false);
@@ -119,10 +119,10 @@ describe('ServerConfig KEK persistence & production fail-fast', () => {
       text: string;
       html: string;
     };
-    expect(body.from).toBe('Molecular <auth@pubmol.online>');
+    expect(body.from).toBe('Molecular <auth@molpub.online>');
     expect(body.to).toEqual(['owner@clinic.example']);
     expect(body.text).toContain(
-      'https://app.pubmol.online/onboarding?email=owner%40clinic.example&token=tok_abc_123',
+      'https://app.molpub.online/onboarding?email=owner%40clinic.example&token=tok_abc_123',
     );
     expect(body.html).toContain('tok_abc_123');
   });
