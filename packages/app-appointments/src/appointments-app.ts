@@ -275,4 +275,28 @@ export class AppointmentsApp {
       logicalBytesAfter: metricsAfter.logicalBytes,
     };
   }
+
+  public async exportAndClearReadMessages(): Promise<ExportAndClearResult> {
+    const metricsBefore = await this.space.store.getStorageMetrics();
+    const all = await this.listMessages();
+    const toClear = all.filter((msg) => msg.read);
+
+    for (const msg of toClear) {
+      await this.space.deleteAppRecord('contact', msg.id);
+    }
+
+    const metricsAfter = await this.space.store.getStorageMetrics();
+    const header = ['id', 'fromName', 'contact', 'message', 'createdAt'].join(',');
+    const rows = toClear.map((m) =>
+      [m.id, m.fromName, m.contact, m.message, m.createdAt].map(escapeCsvCell).join(','),
+    );
+
+    return {
+      clearedCount: toClear.length,
+      exportJson: JSON.stringify(toClear, null, 2),
+      exportCsv: [header, ...rows].join('\n'),
+      logicalBytesBefore: metricsBefore.logicalBytes,
+      logicalBytesAfter: metricsAfter.logicalBytes,
+    };
+  }
 }
