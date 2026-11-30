@@ -23,6 +23,7 @@ import {
   encryptRootManifest,
   type RootManifest,
 } from '../src/identity/manifest.js';
+import { fromBase64Url, toBase64Url } from '../src/utils/bytes.js';
 
 describe('Spec 01 — Identity & Personas', () => {
   it('encodes and decodes Ed25519 did:key deterministically', async () => {
@@ -114,5 +115,18 @@ describe('Spec 01 — Identity & Personas', () => {
     // Tampering with timestamp must fail verification
     const tampered = { ...attestation, issuedAt: '2026-12-01T00:00:00.000Z' };
     expect(verifyPersonaLinkAttestation(tampered)).toBe(false);
+  });
+
+  it('decodes both padded and unpadded base64url strings (e.g. 65-byte VAPID public keys)', () => {
+    const raw65 = new Uint8Array(65);
+    raw65[0] = 0x04;
+    for (let i = 1; i < 65; i += 1) {
+      raw65[i] = i;
+    }
+    const padded = toBase64Url(raw65);
+    const unpadded = padded.replace(/=+$/, '');
+    expect(unpadded.length).toBe(87);
+    expect(fromBase64Url(padded)).toEqual(raw65);
+    expect(fromBase64Url(unpadded)).toEqual(raw65);
   });
 });

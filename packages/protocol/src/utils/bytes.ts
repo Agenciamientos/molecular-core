@@ -1,4 +1,4 @@
-import { base64url } from '@scure/base';
+import { base64url, base64urlnopad } from '@scure/base';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -16,7 +16,7 @@ export function toBase64Url(bytes: Uint8Array): string {
 }
 
 export function fromBase64Url(encoded: string): Uint8Array {
-  return base64url.decode(encoded);
+  return encoded.includes('=') ? base64url.decode(encoded) : base64urlnopad.decode(encoded);
 }
 
 export function concatBytes(...chunks: Uint8Array[]): Uint8Array {
