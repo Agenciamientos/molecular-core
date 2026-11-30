@@ -149,6 +149,7 @@ export const SiteDocumentSchema = z.object({
     locale: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).default('en'),
     timezone: z.string().min(1).max(64),
     logoUrl: SafeHttpsUrlSchema.optional(),
+    coverImageUrl: SafeHttpsUrlSchema.optional(),
     theme: StorefrontThemeIdSchema.optional(),
   }),
   services: z.array(StorefrontServiceSchema).max(50),
