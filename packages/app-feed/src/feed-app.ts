@@ -1,5 +1,9 @@
 import type { SpaceClient } from '@molecular/core';
-import { isValidEd25519DidKey, type SpaceChangeEvent } from '@molecular/protocol';
+import {
+  isValidEd25519DidKey,
+  SafeHttpsUrlSchema,
+  type SpaceChangeEvent,
+} from '@molecular/protocol';
 import { z } from 'zod';
 
 export const DEFAULT_FEED_APP_ID = 'feed' as const;
@@ -9,11 +13,19 @@ const DidKeySchema = z.string().refine(isValidEd25519DidKey, {
   message: 'Invalid Ed25519 did:key.',
 });
 
+export const FeedPostImageSchema = z.object({
+  url: SafeHttpsUrlSchema,
+  alt: z.string().trim().min(1).max(200).optional(),
+});
+export type FeedPostImage = z.infer<typeof FeedPostImageSchema>;
+
 export const FeedPostInputSchema = z.object({
-  text: z.string().trim().min(1).max(4000),
+  title: z.string().trim().min(1).max(160).optional(),
+  text: z.string().trim().min(1).max(12_000),
   replyToId: z.string().min(1).max(120).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
   authorLabel: z.string().trim().min(1).max(80).optional(),
+  images: z.array(FeedPostImageSchema).max(4).optional(),
 });
 export type FeedPostInput = z.infer<typeof FeedPostInputSchema>;
 
@@ -21,9 +33,11 @@ export const FeedPostRecordSchema = z.object({
   id: z.string().min(1),
   authorDid: DidKeySchema,
   authorLabel: z.string().optional(),
+  title: z.string().min(1).max(160).optional(),
   text: z.string().min(1),
   replyToId: z.string().optional(),
   tags: z.array(z.string()).default([]),
+  images: z.array(FeedPostImageSchema).max(4).default([]),
   createdAt: z.string().datetime(),
 });
 export type FeedPostRecord = z.infer<typeof FeedPostRecordSchema>;
@@ -69,14 +83,22 @@ export class FeedApp {
     nowMs: number = Date.now(),
   ): Promise<FeedPostRecord> {
     const validated = FeedPostInputSchema.parse(input);
+    if (this.mode === 'private' && validated.images && validated.images.length > 0) {
+      throw new Error(
+        'Public CDN images cannot be attached to private encrypted feed channels.',
+      );
+    }
+
     const id = createSortablePostId(nowMs);
     const record: FeedPostRecord = FeedPostRecordSchema.parse({
       id,
       authorDid: this.space.actor.did,
       ...(validated.authorLabel ? { authorLabel: validated.authorLabel } : {}),
+      ...(validated.title ? { title: validated.title } : {}),
       text: validated.text,
       ...(validated.replyToId ? { replyToId: validated.replyToId } : {}),
       tags: validated.tags ?? [],
+      images: validated.images ?? [],
       createdAt: new Date(nowMs).toISOString(),
     });
 

@@ -153,4 +153,40 @@ describe('@molecular/app-feed — Generic Group Chat & Public Message Feed', () 
     expect(pruned.reclaimedBytes).toBeGreaterThan(0);
     expect(await board.listPosts()).toEqual([]);
   });
+
+  it('supports optional blog titles and images on public feeds while blocking public CDN images on private feeds', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    const space = await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropbox,
+    });
+
+    const publicFeed = new FeedApp({ space, appId: 'feed', mode: 'public-read' });
+    const privateFeed = new FeedApp({ space, appId: 'feed-private', mode: 'private' });
+
+    const article = await publicFeed.post({
+      title: 'Autumn Studio Hours',
+      text: 'We are open **Saturdays** starting this week.',
+      images: [{ url: 'https://cdn.example/photo.webp', alt: 'Studio interior' }],
+      tags: ['hours'],
+    });
+    expect(article.title).toBe('Autumn Studio Hours');
+    expect(article.images).toHaveLength(1);
+    expect(article.images[0]!.url).toBe('https://cdn.example/photo.webp');
+
+    await expect(
+      privateFeed.post({
+        text: 'Private note',
+        images: [{ url: 'https://cdn.example/leaked.webp' }],
+      }),
+    ).rejects.toThrow(/private encrypted feed/i);
+  });
 });

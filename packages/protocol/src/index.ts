@@ -94,9 +94,17 @@ export {
   BusySlotSchema,
   type DayOfWeek,
   DayOfWeekSchema,
+  isSafeMediaUrl,
   OpeningHoursSchema,
+  SafeHttpsUrlSchema,
   type SiteDocument,
   SiteDocumentSchema,
+  type StorefrontGalleryPhoto,
+  StorefrontGalleryPhotoSchema,
+  type StorefrontSection,
+  type StorefrontSectionKind,
+  StorefrontSectionKindSchema,
+  StorefrontSectionSchema,
   type StorefrontService,
   StorefrontServiceSchema,
   toSchemaOrgJsonLd,
@@ -138,3 +146,12 @@ export {
   utf8ToBytes,
 } from './utils/bytes.js';
 export { canonicalJsonBytes, canonicalJsonStringify } from './utils/canonical-json.js';
+export {
+  isSafeMarkdownLinkUrl,
+  markdownToPlainExcerpt,
+  parseSafeMarkdown,
+  parseSafeMarkdownInlines,
+  renderSafeMarkdownHtml,
+  type SafeMarkdownBlock,
+  type SafeMarkdownInline,
+} from './utils/safe-markdown.js';

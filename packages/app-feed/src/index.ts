@@ -3,6 +3,8 @@ export {
   FEED_POST_SCHEMA_URI,
   FeedApp,
   type FeedAppOptions,
+  type FeedPostImage,
+  FeedPostImageSchema,
   type FeedPostInput,
   FeedPostInputSchema,
   type FeedPostRecord,

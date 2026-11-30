@@ -14,7 +14,7 @@ const SafeTextSchema = (maxLength: number) =>
       message: 'Raw HTML tags or inline event handlers are not permitted on free-tier storefronts.',
     });
 
-function isSafeMediaUrl(value: string): boolean {
+export function isSafeMediaUrl(value: string): boolean {
   try {
     const parsed = new URL(value);
     if (parsed.protocol === 'https:') {
@@ -33,7 +33,7 @@ function isSafeMediaUrl(value: string): boolean {
   }
 }
 
-const SafeHttpsUrlSchema = z
+export const SafeHttpsUrlSchema = z
   .string()
   .url()
   .refine(isSafeMediaUrl, {
@@ -80,6 +80,29 @@ export const BusySlotSchema = z.object({
   durationMinutes: z.number().int().min(5).max(1440),
 });
 
+export const StorefrontGalleryPhotoSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  url: SafeHttpsUrlSchema,
+  caption: SafeTextSchema(200).optional(),
+});
+export type StorefrontGalleryPhoto = z.infer<typeof StorefrontGalleryPhotoSchema>;
+
+export const StorefrontSectionKindSchema = z.enum(['offer', 'notice', 'text']);
+export type StorefrontSectionKind = z.infer<typeof StorefrontSectionKindSchema>;
+
+export const StorefrontSectionSchema = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  kind: StorefrontSectionKindSchema,
+  title: SafeTextSchema(120),
+  badge: SafeTextSchema(40).optional(),
+  /** Rendered via Safe Markdown (zero raw HTML). */
+  body: SafeTextSchema(4000),
+  imageUrl: SafeHttpsUrlSchema.optional(),
+  ctaLabel: SafeTextSchema(60).optional(),
+  ctaTarget: z.enum(['booking', 'contact']).optional(),
+});
+export type StorefrontSection = z.infer<typeof StorefrontSectionSchema>;
+
 export const SiteDocumentSchema = z.object({
   version: z.literal(1),
   spaceDid: DidKeySchema,
@@ -87,7 +110,7 @@ export const SiteDocumentSchema = z.object({
   profile: z.object({
     name: SafeTextSchema(120),
     tagline: SafeTextSchema(240).optional(),
-    description: SafeTextSchema(2000).optional(),
+    description: SafeTextSchema(4000).optional(),
     locale: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).default('en'),
     timezone: z.string().min(1).max(64),
     logoUrl: SafeHttpsUrlSchema.optional(),
@@ -95,6 +118,8 @@ export const SiteDocumentSchema = z.object({
   services: z.array(StorefrontServiceSchema).max(50),
   openingHours: z.array(OpeningHoursSchema).max(14),
   busySlots: z.array(BusySlotSchema).max(500).default([]),
+  gallery: z.array(StorefrontGalleryPhotoSchema).max(16).optional(),
+  sections: z.array(StorefrontSectionSchema).max(10).optional(),
   contactEnabled: z.boolean().default(true),
 });
 export type SiteDocument = z.infer<typeof SiteDocumentSchema>;
