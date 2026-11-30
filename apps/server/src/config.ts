@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { PlanTier } from '@molecular/protocol';
+
 export interface S3Config {
   endpoint?: string;
   region: string;
@@ -22,6 +24,15 @@ export interface BotChallengeConfig {
   powDifficulty: number;
   turnstileSecretKey?: string;
   turnstileSiteKey?: string;
+}
+
+export interface AdminConfig {
+  host: string;
+  port: number;
+  /** Shared bearer/login secret for the network-isolated Agency Admin server (>= 16 chars). */
+  token: string;
+  /** Idle/absolute lifetime of HTML dashboard HttpOnly session cookies in seconds. */
+  sessionTtlSeconds: number;
 }
 
 export interface ServerConfig {
@@ -51,11 +62,33 @@ export interface ServerConfig {
   vapid?: VapidConfig;
   s3?: S3Config;
   botChallenge: BotChallengeConfig;
+  /** Optional network-isolated Agency Admin listener (enabled only when configured). */
+  admin?: AdminConfig;
 }
 
 export const DEFAULT_FREE_NVME_BYTES = 2 * 1024 * 1024; // 2 MB
 export const DEFAULT_FREE_S3_BYTES = 10 * 1024 * 1024; // 10 MB
 export const DEFAULT_MAX_RAW_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MB raw input before WebP re-encode
+export const DEFAULT_ADMIN_SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
+export const MIN_ADMIN_TOKEN_LENGTH = 16;
+
+export const PLAN_TIER_PRESETS: Record<
+  PlanTier,
+  { nvmeLimitBytes: number; s3LimitBytes: number }
+> = {
+  free: {
+    nvmeLimitBytes: DEFAULT_FREE_NVME_BYTES,
+    s3LimitBytes: DEFAULT_FREE_S3_BYTES,
+  },
+  starter: {
+    nvmeLimitBytes: 25 * 1024 * 1024, // 25 MB
+    s3LimitBytes: 250 * 1024 * 1024, // 250 MB
+  },
+  pro: {
+    nvmeLimitBytes: 100 * 1024 * 1024, // 100 MB
+    s3LimitBytes: 2 * 1024 * 1024 * 1024, // 2 GB
+  },
+};
 
 function parseKek(raw: string): Uint8Array {
   const buf = Buffer.from(raw.trim(), 'base64url');
@@ -92,6 +125,23 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
   const port = overrides.port ?? 3000;
   const host = overrides.host ?? '127.0.0.1';
 
+  let admin: AdminConfig | undefined;
+  if (overrides.admin) {
+    const token = overrides.admin.token.trim();
+    if (token.length < MIN_ADMIN_TOKEN_LENGTH) {
+      throw new Error(
+        `Admin token must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters long.`,
+      );
+    }
+    admin = {
+      host: overrides.admin.host || '127.0.0.1',
+      port: overrides.admin.port ?? 3001,
+      token,
+      sessionTtlSeconds:
+        overrides.admin.sessionTtlSeconds ?? DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+    };
+  }
+
   return {
     host,
     port,
@@ -119,6 +169,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
       mode: 'pow',
       powDifficulty: 14,
     },
+    admin,
   };
 }
 
@@ -166,6 +217,18 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     );
   }
 
+  const adminToken = env.MOLECULAR_ADMIN_TOKEN?.trim();
+  const admin: AdminConfig | undefined = adminToken
+    ? {
+        host: env.MOLECULAR_ADMIN_HOST ?? '127.0.0.1',
+        port: env.MOLECULAR_ADMIN_PORT ? Number.parseInt(env.MOLECULAR_ADMIN_PORT, 10) : 3001,
+        token: adminToken,
+        sessionTtlSeconds: env.MOLECULAR_ADMIN_SESSION_TTL_SECONDS
+          ? Number.parseInt(env.MOLECULAR_ADMIN_SESSION_TTL_SECONDS, 10)
+          : DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+      }
+    : undefined;
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port: env.PORT ? Number.parseInt(env.PORT, 10) : 3000,
@@ -189,5 +252,6 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
       turnstileSecretKey: env.MOLECULAR_TURNSTILE_SECRET_KEY,
       turnstileSiteKey: env.MOLECULAR_TURNSTILE_SITE_KEY,
     },
+    admin,
   });
 }

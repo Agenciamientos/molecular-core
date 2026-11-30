@@ -108,6 +108,38 @@ export interface MediaUploadGrantRow {
 
 export type BlocklistKind = 'space_did' | 'subdomain' | 'account_id' | 'ip';
 
+export interface BlocklistRow {
+  kind: BlocklistKind;
+  value: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface AdminAuditLogRow {
+  id: string;
+  actor: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  metadata_json: string;
+  created_at: string;
+}
+
+export interface ServerStats {
+  totalAccounts: number;
+  activeAccounts: number;
+  suspendedAccounts: number;
+  totalSpaces: number;
+  activeSpaces: number;
+  takedownSpaces: number;
+  totalNvmeUsedBytes: number;
+  totalS3UsedBytes: number;
+  pendingDropBoxItems: number;
+  mediaAssetCount: number;
+  blocklistCount: number;
+  activeSessionCount: number;
+}
+
 export class ControlPlaneDb {
   public readonly db: DatabaseSync;
 
@@ -137,6 +169,25 @@ export class ControlPlaneDb {
          ON CONFLICT(kind, value) DO UPDATE SET reason = excluded.reason`,
       )
       .run(kind, value, reason, new Date().toISOString());
+  }
+
+  public listBlocklist(options: { kind?: BlocklistKind; limit?: number } = {}): BlocklistRow[] {
+    const limit = Math.max(1, Math.min(options.limit ?? 200, 1000));
+    if (options.kind) {
+      return this.db
+        .prepare('SELECT * FROM blocklist WHERE kind = ? ORDER BY created_at DESC LIMIT ?')
+        .all(options.kind, limit) as unknown as BlocklistRow[];
+    }
+    return this.db
+      .prepare('SELECT * FROM blocklist ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as unknown as BlocklistRow[];
+  }
+
+  public removeFromBlocklist(kind: BlocklistKind, value: string): boolean {
+    const result = this.db
+      .prepare('DELETE FROM blocklist WHERE kind = ? AND value = ?')
+      .run(kind, value);
+    return Number(result.changes) > 0;
   }
 
   // --- Accounts ---
@@ -217,6 +268,48 @@ export class ControlPlaneDb {
     return this.findAccountById(accountId);
   }
 
+  public setAccountStatus(accountId: string, status: 'active' | 'suspended'): AccountRow | null {
+    const existing = this.findAccountById(accountId);
+    if (!existing) {
+      return null;
+    }
+    this.db
+      .prepare('UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?')
+      .run(status, new Date().toISOString(), accountId);
+    return this.findAccountById(accountId);
+  }
+
+  public listAccounts(
+    options: {
+      search?: string;
+      status?: 'active' | 'suspended';
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): AccountRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.status) {
+      clauses.push('status = ?');
+      params.push(options.status);
+    }
+    if (options.search && options.search.trim().length > 0) {
+      const pattern = `%${options.search.trim().toLowerCase()}%`;
+      clauses.push('(LOWER(id) LIKE ? OR LOWER(auth_did) LIKE ? OR LOWER(COALESCE(email, \'\')) LIKE ?)');
+      params.push(pattern, pattern, pattern);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
+    const offset = Math.max(0, options.offset ?? 0);
+    params.push(limit, offset);
+
+    return this.db
+      .prepare(`SELECT * FROM accounts ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params) as unknown as AccountRow[];
+  }
+
   public getAccountQuota(accountId: string): QuotaStatus | null {
     const account = this.findAccountById(accountId);
     if (!account) {
@@ -270,6 +363,44 @@ export class ControlPlaneDb {
       .all(accountId) as unknown as SpaceRow[];
   }
 
+  public listSpaces(
+    options: {
+      search?: string;
+      status?: 'active' | 'takedown';
+      accountId?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ): SpaceRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.status) {
+      clauses.push('status = ?');
+      params.push(options.status);
+    }
+    if (options.accountId) {
+      clauses.push('account_id = ?');
+      params.push(options.accountId);
+    }
+    if (options.search && options.search.trim().length > 0) {
+      const pattern = `%${options.search.trim().toLowerCase()}%`;
+      clauses.push(
+        "(LOWER(space_did) LIKE ? OR LOWER(account_id) LIKE ? OR LOWER(COALESCE(subdomain, '')) LIKE ? OR LOWER(COALESCE(custom_domain, '')) LIKE ?)",
+      );
+      params.push(pattern, pattern, pattern, pattern);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
+    const offset = Math.max(0, options.offset ?? 0);
+    params.push(limit, offset);
+
+    return this.db
+      .prepare(`SELECT * FROM spaces ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .all(...params) as unknown as SpaceRow[];
+  }
+
   public registerSpace(options: {
     spaceDid: string;
     accountId: string;
@@ -308,6 +439,14 @@ export class ControlPlaneDb {
     this.db
       .prepare('UPDATE spaces SET status = ?, updated_at = ? WHERE space_did = ?')
       .run(status, new Date().toISOString(), spaceDid);
+  }
+
+  public unmapSpaceDomains(spaceDid: string): void {
+    this.db
+      .prepare(
+        'UPDATE spaces SET subdomain = NULL, custom_domain = NULL, updated_at = ? WHERE space_did = ?',
+      )
+      .run(new Date().toISOString(), spaceDid);
   }
 
   // --- Auth Challenges & Sessions ---
@@ -379,6 +518,11 @@ export class ControlPlaneDb {
 
   public deleteSession(tokenHash: string): void {
     this.db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  public deleteSessionsByAccount(accountId: string): number {
+    const result = this.db.prepare('DELETE FROM sessions WHERE account_id = ?').run(accountId);
+    return Number(result.changes);
   }
 
   // --- Custodial Vaults ---
@@ -533,6 +677,13 @@ export class ControlPlaneDb {
     return Number(result.changes) > 0;
   }
 
+  public deleteDropBoxItemsBySpace(spaceDid: string): number {
+    const result = this.db
+      .prepare('DELETE FROM inbox_buffer WHERE space_did = ?')
+      .run(spaceDid);
+    return Number(result.changes);
+  }
+
   // --- Push Subscriptions ---
 
   public upsertPushSubscription(options: {
@@ -567,6 +718,13 @@ export class ControlPlaneDb {
 
   public deletePushSubscriptionById(id: string): void {
     this.db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(id);
+  }
+
+  public deletePushSubscriptionsBySpace(spaceDid: string): number {
+    const result = this.db
+      .prepare('DELETE FROM push_subscriptions WHERE space_did = ?')
+      .run(spaceDid);
+    return Number(result.changes);
   }
 
   // --- Media Grants & Assets ---
@@ -682,6 +840,23 @@ export class ControlPlaneDb {
     });
   }
 
+  public listMediaAssetsBySpace(spaceDid: string): MediaAssetRow[] {
+    return this.db
+      .prepare('SELECT * FROM media_assets WHERE space_did = ? ORDER BY created_at DESC')
+      .all(spaceDid) as unknown as MediaAssetRow[];
+  }
+
+  public deleteMediaAssetsBySpace(spaceDid: string): number {
+    return withTransaction(this.db, () => {
+      const result = this.db
+        .prepare('DELETE FROM media_assets WHERE space_did = ?')
+        .run(spaceDid);
+      this.db.prepare('DELETE FROM media_upload_grants WHERE space_did = ?').run(spaceDid);
+      this.recomputeSpaceS3Bytes(spaceDid);
+      return Number(result.changes);
+    });
+  }
+
   // --- Audit & Periodic Sweeps ---
 
   public writeAuditLog(entry: {
@@ -705,6 +880,88 @@ export class ControlPlaneDb {
         JSON.stringify(entry.metadata ?? {}),
         new Date().toISOString(),
       );
+  }
+
+  public listAuditLogs(
+    options: { action?: string; targetId?: string; limit?: number } = {},
+  ): AdminAuditLogRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.action && options.action.trim().length > 0) {
+      clauses.push('action = ?');
+      params.push(options.action.trim());
+    }
+    if (options.targetId && options.targetId.trim().length > 0) {
+      clauses.push('target_id = ?');
+      params.push(options.targetId.trim());
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
+    params.push(limit);
+
+    return this.db
+      .prepare(`SELECT * FROM admin_audit_log ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as unknown as AdminAuditLogRow[];
+  }
+
+  public getServerStats(nowIso: string = new Date().toISOString()): ServerStats {
+    const acct = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+           COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended
+         FROM accounts`,
+      )
+      .get() as { total: number; active: number; suspended: number };
+
+    const sp = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+           COALESCE(SUM(CASE WHEN status = 'takedown' THEN 1 ELSE 0 END), 0) AS takedown,
+           COALESCE(SUM(nvme_used_bytes), 0) AS nvme_bytes,
+           COALESCE(SUM(s3_used_bytes), 0) AS s3_bytes
+         FROM spaces`,
+      )
+      .get() as {
+      total: number;
+      active: number;
+      takedown: number;
+      nvme_bytes: number;
+      s3_bytes: number;
+    };
+
+    const dropbox = this.db
+      .prepare('SELECT COUNT(*) AS count FROM inbox_buffer WHERE expires_at > ?')
+      .get(nowIso) as { count: number };
+    const media = this.db.prepare('SELECT COUNT(*) AS count FROM media_assets').get() as {
+      count: number;
+    };
+    const blocked = this.db.prepare('SELECT COUNT(*) AS count FROM blocklist').get() as {
+      count: number;
+    };
+    const sessions = this.db
+      .prepare('SELECT COUNT(*) AS count FROM sessions WHERE expires_at > ?')
+      .get(nowIso) as { count: number };
+
+    return {
+      totalAccounts: Number(acct.total),
+      activeAccounts: Number(acct.active),
+      suspendedAccounts: Number(acct.suspended),
+      totalSpaces: Number(sp.total),
+      activeSpaces: Number(sp.active),
+      takedownSpaces: Number(sp.takedown),
+      totalNvmeUsedBytes: Number(sp.nvme_bytes),
+      totalS3UsedBytes: Number(sp.s3_bytes),
+      pendingDropBoxItems: Number(dropbox.count),
+      mediaAssetCount: Number(media.count),
+      blocklistCount: Number(blocked.count),
+      activeSessionCount: Number(sessions.count),
+    };
   }
 
   public sweepExpired(nowIso: string = new Date().toISOString()): {

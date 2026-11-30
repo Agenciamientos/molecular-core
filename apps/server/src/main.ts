@@ -7,6 +7,11 @@ async function main(): Promise<void> {
 
   const address = await server.start();
   server.app.log.info(`Molecular helper server listening at ${address}`);
+  if (server.adminAddress) {
+    server.app.log.info(
+      `Molecular Agency Admin listening at ${server.adminAddress}/admin (network-isolated)`,
+    );
+  }
 
   const shutdown = async () => {
     server.app.log.info('Shutting down Molecular helper server...');

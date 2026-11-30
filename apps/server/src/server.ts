@@ -6,6 +6,8 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 
+import { createAdminServer } from './admin/server.js';
+import { AdminService } from './admin/service.js';
 import { AuthService, type Mailer, MemoryMailer } from './auth/service.js';
 import { createServerConfig, type ServerConfig } from './config.js';
 import { ControlPlaneDb } from './db/control-plane.js';
@@ -34,10 +36,15 @@ export interface CreateMolecularServerOptions {
   objectStorage?: ObjectStorageAdapter;
   botChallengeVerifier?: BotChallengeVerifier;
   logger?: boolean;
+  /** Optional clock override for deterministic admin session expiration tests. */
+  adminNow?: () => number;
 }
 
 export interface MolecularServerInstance {
   readonly app: FastifyInstance;
+  readonly adminApp?: FastifyInstance;
+  readonly adminService: AdminService;
+  adminAddress?: string;
   readonly config: ServerConfig;
   readonly controlDb: ControlPlaneDb;
   readonly spaceStoreManager: SpaceStoreManager;
@@ -107,7 +114,12 @@ export async function createMolecularServer(
 
   registerAuthRoutes(app, { config, controlDb, authService, mailer });
   registerSpaceRoutes(app, { config, controlDb, authService, spaceStoreManager });
-  registerSyncWsRoute(app, { config, controlDb, authService, spaceStoreManager });
+  const syncWsController = registerSyncWsRoute(app, {
+    config,
+    controlDb,
+    authService,
+    spaceStoreManager,
+  });
   registerDropBoxRoutes(app, {
     config,
     controlDb,
@@ -118,6 +130,22 @@ export async function createMolecularServer(
   });
   registerMediaRoutes(app, { config, controlDb, authService, objectStorage });
   registerStorefrontRoutes(app, { config, controlDb, spaceStoreManager });
+
+  const adminService = new AdminService({
+    controlDb,
+    spaceStoreManager,
+    objectStorage,
+    syncWsController,
+  });
+
+  const adminServer = config.admin
+    ? await createAdminServer({
+        adminConfig: config.admin,
+        adminService,
+        logger: options.logger,
+        now: options.adminNow,
+      })
+    : undefined;
 
   const sweepTimer = setInterval(() => {
     try {
@@ -130,8 +158,10 @@ export async function createMolecularServer(
 
   let closed = false;
 
-  return {
+  const instance: MolecularServerInstance = {
     app,
+    adminApp: adminServer?.app,
+    adminService,
     config,
     controlDb,
     spaceStoreManager,
@@ -140,7 +170,19 @@ export async function createMolecularServer(
     pushSender,
     objectStorage,
     async start(): Promise<string> {
-      return app.listen({ host: config.host, port: config.port });
+      const address = await app.listen({ host: config.host, port: config.port });
+      if (adminServer && config.admin) {
+        try {
+          instance.adminAddress = await adminServer.app.listen({
+            host: config.admin.host,
+            port: config.admin.port,
+          });
+        } catch (err) {
+          await app.close();
+          throw err;
+        }
+      }
+      return address;
     },
     async close(): Promise<void> {
       if (closed) {
@@ -148,9 +190,14 @@ export async function createMolecularServer(
       }
       closed = true;
       clearInterval(sweepTimer);
+      if (adminServer) {
+        await adminServer.app.close();
+      }
       await app.close();
       await spaceStoreManager.close();
       controlDb.close();
     },
   };
+
+  return instance;
 }

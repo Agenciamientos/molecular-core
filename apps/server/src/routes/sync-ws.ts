@@ -21,6 +21,11 @@ function sendFrame(socket: ServerWsSocket, frame: WsServerFrame): void {
   }
 }
 
+export interface SyncWsController {
+  disconnectSpace(spaceDid: string, reason?: string): number;
+  disconnectAccount(accountId: string, reason?: string): number;
+}
+
 /**
  * Registers the authenticated WebSocket blind-seeding sync endpoint (`/ws/sync`).
  * Enforces:
@@ -37,9 +42,10 @@ export function registerSyncWsRoute(
     authService: AuthService;
     spaceStoreManager: SpaceStoreManager;
   },
-): void {
+): SyncWsController {
   const { config, controlDb, authService, spaceStoreManager } = deps;
   const peersBySpace = new Map<string, Set<ServerWsSocket>>();
+  const peersByAccount = new Map<string, Set<ServerWsSocket>>();
 
   app.get('/ws/sync', { websocket: true }, (rawSocket, req) => {
     const socket = rawSocket as unknown as ServerWsSocket;
@@ -68,6 +74,16 @@ export function registerSyncWsRoute(
         }
       }
       subscribedSpaces.clear();
+
+      if (auth) {
+        const acctSet = peersByAccount.get(auth.account.id);
+        if (acctSet) {
+          acctSet.delete(socket);
+          if (acctSet.size === 0) {
+            peersByAccount.delete(auth.account.id);
+          }
+        }
+      }
     };
 
     socket.on('close', cleanup);
@@ -147,6 +163,12 @@ export function registerSyncWsRoute(
           }
 
           auth = verified;
+          let acctPeers = peersByAccount.get(verified.account.id);
+          if (!acctPeers) {
+            acctPeers = new Set();
+            peersByAccount.set(verified.account.id, acctPeers);
+          }
+          acctPeers.add(socket);
           sendFrame(socket, { type: 'auth_ok', spaceDids: allowedSpaceDids });
           return;
         }
@@ -259,4 +281,39 @@ export function registerSyncWsRoute(
       }
     });
   });
+
+  return {
+    disconnectSpace(spaceDid: string, reason = 'Space unavailable'): number {
+      const peers = peersBySpace.get(spaceDid);
+      if (!peers) {
+        return 0;
+      }
+      const snapshot = [...peers];
+      for (const peer of snapshot) {
+        sendFrame(peer, {
+          type: 'error',
+          code: 'SPACE_DISCONNECTED',
+          message: reason,
+        });
+        peer.close(1008, reason);
+      }
+      return snapshot.length;
+    },
+    disconnectAccount(accountId: string, reason = 'Account suspended'): number {
+      const peers = peersByAccount.get(accountId);
+      if (!peers) {
+        return 0;
+      }
+      const snapshot = [...peers];
+      for (const peer of snapshot) {
+        sendFrame(peer, {
+          type: 'error',
+          code: 'ACCOUNT_SUSPENDED',
+          message: reason,
+        });
+        peer.close(1008, reason);
+      }
+      return snapshot.length;
+    },
+  };
 }
