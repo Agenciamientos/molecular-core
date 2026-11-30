@@ -533,6 +533,18 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
           ctaTarget: 'booking',
         },
       ],
+      navigation: [
+        { id: 'nav-home', kind: 'anchor', label: 'Home', target: 'home' },
+        { id: 'nav-services', kind: 'anchor', label: 'Cuts', target: 'services' },
+        {
+          id: 'nav-promo',
+          kind: 'tag-collection',
+          label: 'Seasonal Offers',
+          tag: 'promo',
+          description: 'Curated **monthly** studio specials.',
+          showOnHome: true,
+        },
+      ],
       openingHours: [{ dayOfWeek: ['Tue', 'Wed', 'Thu'], opens: '09:30', closes: '18:30' }],
       busySlots: [],
       contactEnabled: true,
@@ -578,6 +590,11 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(html).toContain('Photo Gallery');
     expect(html).toContain('Morning light by the chair');
     expect(html).toContain('id="molecular-lightbox"');
+    expect(html).toContain('class="top-nav"');
+    expect(html).toContain('href="/posts/tag/promo"');
+    expect(html).toContain('id="collection-promo"');
+    expect(html).toContain('Seasonal Offers');
+    expect(html).toContain('<strong>monthly</strong>');
     expect(html).toContain('Updates &amp; Announcements');
     expect(html).toContain('Saturday Openings');
     expect(html).toContain('https://cdn.sites.localhost/demo/post1.webp');
@@ -610,6 +627,23 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     expect(blogPostHtml).toContain('<strong>Saturday</strong>');
     expect(blogPostHtml).toContain('https://cdn.sites.localhost/demo/post1.webp');
     expect(blogPostHtml).not.toContain('<script>alert(1)</script>');
+
+    // Tag-driven Post Collection page (/posts/tag/:tag)
+    const tagCollectionRes = await fetch(`${baseUrl}/posts/tag/promo`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(tagCollectionRes.status).toBe(200);
+    expect(tagCollectionRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const tagCollectionHtml = await tagCollectionRes.text();
+    expect(tagCollectionHtml).toContain('Seasonal Offers');
+    expect(tagCollectionHtml).toContain('<strong>monthly</strong>');
+    expect(tagCollectionHtml).toContain('Saturday Openings');
+    expect(tagCollectionHtml).toContain('aria-current="page"');
+
+    const invalidTagRes = await fetch(`${baseUrl}/posts/tag/BAD!TAG`, {
+      headers: { 'x-molecular-host': 'cedar-studio.sites.localhost' },
+    });
+    expect(invalidTagRes.status).toBe(404);
 
     // Replies and invalid post IDs must return 404 on /posts/:postId
     const replyRes = await fetch(`${baseUrl}/posts/${encodeURIComponent(replyPost.id)}`, {

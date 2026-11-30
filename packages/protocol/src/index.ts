@@ -101,12 +101,17 @@ export {
   SiteDocumentSchema,
   type StorefrontGalleryPhoto,
   StorefrontGalleryPhotoSchema,
+  type StorefrontNavAnchorTarget,
+  StorefrontNavAnchorTargetSchema,
+  type StorefrontNavItem,
+  StorefrontNavItemSchema,
   type StorefrontSection,
   type StorefrontSectionKind,
   StorefrontSectionKindSchema,
   StorefrontSectionSchema,
   type StorefrontService,
   StorefrontServiceSchema,
+  StorefrontTagSlugSchema,
   toSchemaOrgJsonLd,
 } from './storefront/site-schema.js';
 

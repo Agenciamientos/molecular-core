@@ -103,6 +103,37 @@ export const StorefrontSectionSchema = z.object({
 });
 export type StorefrontSection = z.infer<typeof StorefrontSectionSchema>;
 
+export const StorefrontTagSlugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/, {
+  message: 'Tag slug must use lowercase letters, numbers, and hyphens only.',
+});
+
+export const StorefrontNavAnchorTargetSchema = z.enum([
+  'home',
+  'services',
+  'gallery',
+  'hours',
+  'posts',
+]);
+export type StorefrontNavAnchorTarget = z.infer<typeof StorefrontNavAnchorTargetSchema>;
+
+export const StorefrontNavItemSchema = z.discriminatedUnion('kind', [
+  z.object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+    kind: z.literal('anchor'),
+    label: SafeTextSchema(40),
+    target: StorefrontNavAnchorTargetSchema,
+  }),
+  z.object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+    kind: z.literal('tag-collection'),
+    label: SafeTextSchema(40),
+    tag: StorefrontTagSlugSchema,
+    description: SafeTextSchema(600).optional(),
+    showOnHome: z.boolean().default(false),
+  }),
+]);
+export type StorefrontNavItem = z.infer<typeof StorefrontNavItemSchema>;
+
 export const SiteDocumentSchema = z.object({
   version: z.literal(1),
   spaceDid: DidKeySchema,
@@ -120,6 +151,7 @@ export const SiteDocumentSchema = z.object({
   busySlots: z.array(BusySlotSchema).max(500).default([]),
   gallery: z.array(StorefrontGalleryPhotoSchema).max(16).optional(),
   sections: z.array(StorefrontSectionSchema).max(10).optional(),
+  navigation: z.array(StorefrontNavItemSchema).max(8).optional(),
   contactEnabled: z.boolean().default(true),
 });
 export type SiteDocument = z.infer<typeof SiteDocumentSchema>;
