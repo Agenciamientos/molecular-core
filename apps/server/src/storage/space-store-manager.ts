@@ -13,7 +13,7 @@ import {
 } from '@molecular/protocol';
 
 import type { ControlPlaneDb } from '../db/control-plane.js';
-import { openSqliteDatabase } from '../db/sqlite.js';
+import { openSqliteDatabase, vacuumSqliteInto } from '../db/sqlite.js';
 import { DiskPayloadDriver, sweepUnreferencedPayloadsFromArchive } from './disk-payload-driver.js';
 import { initWillowKvSchema, SqliteKvDriver } from './sqlite-kv-driver.js';
 
@@ -400,6 +400,10 @@ export class SpaceStoreManager {
     await handle.store.close();
     this.handles.delete(spaceDid);
     this.controlDb.updateSpaceNvmeBytes(spaceDid, 0);
+  }
+
+  public backupDatabaseTo(destPath: string): void {
+    vacuumSqliteInto(this.willowDb, destPath);
   }
 
   public async close(): Promise<void> {

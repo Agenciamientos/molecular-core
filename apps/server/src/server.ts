@@ -9,6 +9,8 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { createAdminServer } from './admin/server.js';
 import { AdminService } from './admin/service.js';
 import { AuthService, type Mailer, MemoryMailer } from './auth/service.js';
+import { BackupService } from './backup/service.js';
+import type { BackupStorageAdapter } from './backup/storage.js';
 import { createServerConfig, type ServerConfig } from './config.js';
 import { ControlPlaneDb } from './db/control-plane.js';
 import {
@@ -34,6 +36,7 @@ export interface CreateMolecularServerOptions {
   mailer?: Mailer;
   pushSender?: PushSender;
   objectStorage?: ObjectStorageAdapter;
+  backupStorage?: BackupStorageAdapter;
   botChallengeVerifier?: BotChallengeVerifier;
   logger?: boolean;
   /** Optional clock override for deterministic admin session expiration tests. */
@@ -44,6 +47,7 @@ export interface MolecularServerInstance {
   readonly app: FastifyInstance;
   readonly adminApp?: FastifyInstance;
   readonly adminService: AdminService;
+  readonly backupService?: BackupService;
   adminAddress?: string;
   readonly config: ServerConfig;
   readonly controlDb: ControlPlaneDb;
@@ -131,11 +135,22 @@ export async function createMolecularServer(
   registerMediaRoutes(app, { config, controlDb, authService, objectStorage });
   registerStorefrontRoutes(app, { config, controlDb, spaceStoreManager });
 
+  const backupService = config.backup
+    ? new BackupService({
+        dataDir: config.dataDir,
+        backupConfig: config.backup,
+        storage: options.backupStorage,
+        controlDb,
+        spaceStoreManager,
+      })
+    : undefined;
+
   const adminService = new AdminService({
     controlDb,
     spaceStoreManager,
     objectStorage,
     syncWsController,
+    backupService,
   });
 
   const adminServer = config.admin
@@ -162,6 +177,7 @@ export async function createMolecularServer(
     app,
     adminApp: adminServer?.app,
     adminService,
+    backupService,
     config,
     controlDb,
     spaceStoreManager,

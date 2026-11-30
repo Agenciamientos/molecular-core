@@ -40,3 +40,20 @@ export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
     throw err;
   }
 }
+
+/**
+ * Produces a standalone, WAL-consistent, compacted SQLite snapshot file at `destPath`
+ * using SQLite's built-in `VACUUM INTO` statement without blocking concurrent readers.
+ */
+export function vacuumSqliteInto(db: DatabaseSync, destPath: string): void {
+  const resolved = path.resolve(destPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  try {
+    fs.unlinkSync(resolved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  db.prepare('VACUUM INTO ?').run(resolved);
+}

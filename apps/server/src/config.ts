@@ -4,6 +4,8 @@ import path from 'node:path';
 
 import type { PlanTier } from '@molecular/protocol';
 
+import { parseBackupKey } from './backup/crypto.js';
+
 export interface S3Config {
   endpoint?: string;
   region: string;
@@ -35,6 +37,22 @@ export interface AdminConfig {
   sessionTtlSeconds: number;
 }
 
+export interface BackupConfig {
+  /** 32-byte AES-256-GCM encryption key dedicated to cold snapshots (separate from vaultKek). */
+  encryptionKey: Uint8Array;
+  keyId: string;
+  /** Key prefix inside S3/local backup storage (e.g. "backups/"). */
+  prefix: string;
+  /** Maximum number of encrypted snapshots retained after pruning (default 14). */
+  retentionCount: number;
+  /** Whether to include local `data/media/` files when S3 object storage is not used. */
+  includeLocalMedia: boolean;
+  /** Local filesystem backup directory when S3 backup storage is not configured. */
+  localDir?: string;
+  /** S3 / Backblaze B2 / Cloudflare R2 target for encrypted snapshots. */
+  s3?: S3Config;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -64,6 +82,8 @@ export interface ServerConfig {
   botChallenge: BotChallengeConfig;
   /** Optional network-isolated Agency Admin listener (enabled only when configured). */
   admin?: AdminConfig;
+  /** Optional encrypted cold-snapshot backup configuration (enabled when MOLECULAR_BACKUP_KEY is set). */
+  backup?: BackupConfig;
 }
 
 export const DEFAULT_FREE_NVME_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -71,6 +91,7 @@ export const DEFAULT_FREE_S3_BYTES = 10 * 1024 * 1024; // 10 MB
 export const DEFAULT_MAX_RAW_MEDIA_BYTES = 5 * 1024 * 1024; // 5 MB raw input before WebP re-encode
 export const DEFAULT_ADMIN_SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 export const MIN_ADMIN_TOKEN_LENGTH = 16;
+export const DEFAULT_BACKUP_RETENTION_COUNT = 14;
 
 export const PLAN_TIER_PRESETS: Record<
   PlanTier,
@@ -170,6 +191,67 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
       powDifficulty: 14,
     },
     admin,
+    backup: overrides.backup,
+  };
+}
+
+export function loadBackupConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  fallbackS3?: S3Config,
+): BackupConfig | undefined {
+  const rawKey = env.MOLECULAR_BACKUP_KEY?.trim();
+  if (!rawKey) {
+    return undefined;
+  }
+
+  const encryptionKey = parseBackupKey(rawKey);
+  const dedicatedS3 =
+    env.MOLECULAR_BACKUP_S3_BUCKET &&
+    env.MOLECULAR_BACKUP_S3_ACCESS_KEY_ID &&
+    env.MOLECULAR_BACKUP_S3_SECRET_ACCESS_KEY
+      ? {
+          endpoint: env.MOLECULAR_BACKUP_S3_ENDPOINT,
+          region: env.MOLECULAR_BACKUP_S3_REGION ?? 'auto',
+          bucket: env.MOLECULAR_BACKUP_S3_BUCKET,
+          accessKeyId: env.MOLECULAR_BACKUP_S3_ACCESS_KEY_ID,
+          secretAccessKey: env.MOLECULAR_BACKUP_S3_SECRET_ACCESS_KEY,
+          forcePathStyle: env.MOLECULAR_BACKUP_S3_FORCE_PATH_STYLE === 'true',
+        }
+      : undefined;
+
+  const s3 = dedicatedS3 ?? fallbackS3;
+  const rawPrefix = (env.MOLECULAR_BACKUP_PREFIX ?? 'backups/').replace(/^\/+/, '');
+  const prefix = rawPrefix.endsWith('/') || rawPrefix === '' ? rawPrefix : `${rawPrefix}/`;
+
+  const parsedRetention = env.MOLECULAR_BACKUP_RETENTION_COUNT
+    ? Number.parseInt(env.MOLECULAR_BACKUP_RETENTION_COUNT, 10)
+    : DEFAULT_BACKUP_RETENTION_COUNT;
+  const retentionCount =
+    Number.isFinite(parsedRetention) && parsedRetention >= 1
+      ? parsedRetention
+      : DEFAULT_BACKUP_RETENTION_COUNT;
+
+  const dataDir = env.MOLECULAR_DATA_DIR
+    ? path.resolve(env.MOLECULAR_DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+
+  const includeLocalMedia =
+    env.MOLECULAR_BACKUP_INCLUDE_LOCAL_MEDIA !== undefined
+      ? env.MOLECULAR_BACKUP_INCLUDE_LOCAL_MEDIA === 'true'
+      : !fallbackS3;
+
+  return {
+    encryptionKey,
+    keyId: env.MOLECULAR_BACKUP_KEY_ID?.trim() || 'backup-v1',
+    prefix,
+    retentionCount,
+    includeLocalMedia,
+    localDir: s3
+      ? undefined
+      : env.MOLECULAR_BACKUP_DIR
+        ? path.resolve(env.MOLECULAR_BACKUP_DIR)
+        : path.join(dataDir, 'backups'),
+    s3,
   };
 }
 
@@ -229,6 +311,8 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
       }
     : undefined;
 
+  const backup = loadBackupConfigFromEnv(env, s3);
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port: env.PORT ? Number.parseInt(env.PORT, 10) : 3000,
@@ -253,5 +337,6 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
       turnstileSiteKey: env.MOLECULAR_TURNSTILE_SITE_KEY,
     },
     admin,
+    backup,
   });
 }

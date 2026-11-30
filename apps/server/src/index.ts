@@ -31,15 +31,46 @@ export {
   type Mailer,
   MemoryMailer,
 } from './auth/service.js';
+export {
+  decryptSnapshotEnvelope,
+  encryptSnapshotEnvelope,
+  isAllowedSnapshotRelativePath,
+  packSnapshotBundle,
+  parseBackupKey,
+  type SnapshotBundleFile,
+  type SnapshotManifest,
+  type SnapshotManifestFile,
+  unpackSnapshotBundle,
+} from './backup/crypto.js';
+export {
+  type BackupCreateResult,
+  type BackupRestoreResult,
+  BackupService,
+  type BackupVerifyResult,
+  createBackupStorageFromConfig,
+  createOfflineEncryptedSnapshot,
+  restoreEncryptedSnapshot,
+  verifyEncryptedSnapshotBytes,
+} from './backup/service.js';
+export {
+  type BackupStorageAdapter,
+  LocalDiskBackupStorageAdapter,
+  MemoryBackupStorageAdapter,
+  S3BackupStorageAdapter,
+  type StoredBackupObject,
+} from './backup/storage.js';
 export { type AdminCliRuntimeOptions, runAdminCli } from './cli.js';
 export {
   type AdminConfig,
+  type BackupConfig,
   type BotChallengeConfig,
   createServerConfig,
   DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+  DEFAULT_BACKUP_RETENTION_COUNT,
   DEFAULT_FREE_NVME_BYTES,
   DEFAULT_FREE_S3_BYTES,
   DEFAULT_MAX_RAW_MEDIA_BYTES,
+  loadBackupConfigFromEnv,
   loadServerConfigFromEnv,
   MIN_ADMIN_TOKEN_LENGTH,
   PLAN_TIER_PRESETS,

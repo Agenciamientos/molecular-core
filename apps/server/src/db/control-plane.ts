@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { PlanTier, QuotaStatus } from '@molecular/protocol';
 
 import { runControlPlaneMigrations } from './migrations.js';
-import { openSqliteDatabase, withTransaction } from './sqlite.js';
+import { openSqliteDatabase, vacuumSqliteInto, withTransaction } from './sqlite.js';
 
 export interface AccountRow {
   id: string;
@@ -150,6 +150,10 @@ export class ControlPlaneDb {
 
   public close(): void {
     this.db.close();
+  }
+
+  public backupDatabaseTo(destPath: string): void {
+    vacuumSqliteInto(this.db, destPath);
   }
 
   // --- Blocklist ---
