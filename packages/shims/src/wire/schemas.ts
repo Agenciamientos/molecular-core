@@ -431,3 +431,67 @@ export const PollChatInviteResponseSchema = z.discriminatedUnion('status', [
   }),
 ]);
 export type PollChatInviteResponse = z.infer<typeof PollChatInviteResponseSchema>;
+
+// --- Transient Blind Multi-Device Pairing Handoff Wire Schemas (Stage 6.4a) ---
+
+export const DevicePairingRequestSchema = z.object({
+  v: z.literal(1),
+  /** One-time high-entropy pairing token (base64url). */
+  t: z.string().min(16).max(128),
+  /** New device's Ed25519 did:key. */
+  d: DidKeySchema,
+  /** New device's ephemeral X25519 public key (base64url). */
+  x: z.string().min(32).max(128),
+  /** Human-readable device label. */
+  l: z.string().min(1).max(120),
+});
+export type DevicePairingRequest = z.infer<typeof DevicePairingRequestSchema>;
+
+export const PinEncryptedPairingPayloadSchema = z.object({
+  kdf: z.literal('PBKDF2-SHA256'),
+  iterations: z.number().int().min(100_000),
+  salt: z.string().min(1),
+  iv: z.string().min(1),
+  ciphertext: z.string().min(1),
+});
+export type PinEncryptedPairingPayload = z.infer<typeof PinEncryptedPairingPayloadSchema>;
+
+export const DevicePairingBundleSchema = z.object({
+  mode: z.enum(['custodial', 'sovereign-local']),
+  spaceDid: DidKeySchema,
+  stewardDid: DidKeySchema,
+  stewardX25519PubKey: z.string().min(1),
+  subdomain: z.string().nullable(),
+  billingAuthPrivateKey: z.string().min(1),
+  rootManifestEncryptionKey: z.string().min(1),
+  dropboxPrivateKey: z.string().min(1),
+  historicalEpochKeys: z.record(z.string(), z.string().min(1)),
+  createdAt: z.string().datetime(),
+});
+export type DevicePairingBundle = z.infer<typeof DevicePairingBundleSchema>;
+
+export const PublishDevicePairingRequestSchema = z.object({
+  pairingToken: z.string().min(16).max(128),
+  spaceDid: DidKeySchema,
+  encryptedBundle: DropBoxEnvelopeSchema,
+  ttlSeconds: z.number().int().min(30).max(300).optional(),
+});
+export type PublishDevicePairingRequest = z.infer<typeof PublishDevicePairingRequestSchema>;
+
+export const PublishDevicePairingResponseSchema = z.object({
+  ok: z.literal(true),
+  expiresAt: z.string().datetime(),
+});
+export type PublishDevicePairingResponse = z.infer<typeof PublishDevicePairingResponseSchema>;
+
+export const PollDevicePairingResponseSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('pending'),
+  }),
+  z.object({
+    status: z.literal('ready'),
+    encryptedBundle: DropBoxEnvelopeSchema,
+    expiresAt: z.string().datetime(),
+  }),
+]);
+export type PollDevicePairingResponse = z.infer<typeof PollDevicePairingResponseSchema>;

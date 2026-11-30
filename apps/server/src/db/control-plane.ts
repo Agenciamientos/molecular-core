@@ -175,6 +175,14 @@ export interface ChatInviteHandoffRow {
   expires_at: string;
 }
 
+export interface DevicePairingHandoffRow {
+  token_hash: string;
+  space_did: string;
+  encrypted_bundle_json: string;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface AdminAuditLogRow {
   id: string;
   actor: string;
@@ -1540,6 +1548,50 @@ export class ControlPlaneDb {
     return row ?? null;
   }
 
+  // --- Transient Single-Use Blind Device Pairing Handoffs (Stage 6.4a) ---
+
+  public upsertDevicePairingHandoff(input: {
+    tokenHash: string;
+    spaceDid: string;
+    encryptedBundleJson: string;
+    expiresAt: string;
+    nowIso?: string;
+  }): DevicePairingHandoffRow {
+    const now = input.nowIso ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO device_pairing_handoffs (token_hash, space_did, encrypted_bundle_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(token_hash) DO UPDATE SET
+           space_did = excluded.space_did,
+           encrypted_bundle_json = excluded.encrypted_bundle_json,
+           expires_at = excluded.expires_at`,
+      )
+      .run(input.tokenHash, input.spaceDid, input.encryptedBundleJson, now, input.expiresAt);
+    return this.db
+      .prepare('SELECT * FROM device_pairing_handoffs WHERE token_hash = ?')
+      .get(input.tokenHash) as unknown as DevicePairingHandoffRow;
+  }
+
+  /**
+   * Atomically reads and deletes a non-expired pairing handoff (single-use).
+   */
+  public consumeDevicePairingHandoff(
+    tokenHash: string,
+    nowIso: string = new Date().toISOString(),
+  ): DevicePairingHandoffRow | null {
+    return withTransaction(this.db, () => {
+      const row = this.db
+        .prepare('SELECT * FROM device_pairing_handoffs WHERE token_hash = ? AND expires_at > ?')
+        .get(tokenHash, nowIso) as DevicePairingHandoffRow | undefined;
+      if (!row) {
+        return null;
+      }
+      this.db.prepare('DELETE FROM device_pairing_handoffs WHERE token_hash = ?').run(tokenHash);
+      return row;
+    });
+  }
+
   public sweepExpired(nowIso: string = new Date().toISOString()): {
     challenges: number;
     sessions: number;
@@ -1547,6 +1599,8 @@ export class ControlPlaneDb {
     mediaGrants: number;
     handleLeases: number;
   } {
+    this.db.prepare('DELETE FROM device_pairing_handoffs WHERE expires_at <= ?').run(nowIso);
+    this.db.prepare('DELETE FROM chat_invite_handoffs WHERE expires_at <= ?').run(nowIso);
     const challenges = Number(
       this.db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').run(nowIso).changes,
     );

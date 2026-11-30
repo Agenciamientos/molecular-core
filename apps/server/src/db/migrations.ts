@@ -251,6 +251,20 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_chat_invite_handoffs_expires_at ON chat_invite_handoffs(expires_at);
     `,
   },
+  {
+    version: 7,
+    name: '007_device_pairing_handoffs',
+    sql: `
+      CREATE TABLE IF NOT EXISTS device_pairing_handoffs (
+        token_hash TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        encrypted_bundle_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_pairing_handoffs_expires_at ON device_pairing_handoffs(expires_at);
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {
