@@ -188,6 +188,23 @@ export class AppointmentsApp {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  public async markMessageRead(messageId: string): Promise<ContactMessageRecord> {
+    const existingRaw = await this.space.getAppJson<unknown>('contact', messageId, 'private');
+    if (!existingRaw) {
+      throw new Error(`Contact message "${messageId}" not found.`);
+    }
+    const existing = ContactMessageRecordSchema.parse(existingRaw);
+    if (existing.read) {
+      return existing;
+    }
+    const updated: ContactMessageRecord = ContactMessageRecordSchema.parse({
+      ...existing,
+      read: true,
+    });
+    await this.space.putAppJson('contact', messageId, updated, 'private');
+    return updated;
+  }
+
   public async updateAppointmentStatus(
     appointmentId: string,
     status: AppointmentStatus,
