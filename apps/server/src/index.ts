@@ -24,6 +24,7 @@ export {
   signUploadGrantToken,
   verifyUploadGrantToken,
 } from './auth/crypto.js';
+export { ResendMailer, type ResendMailerOptions } from './auth/resend-mailer.js';
 export {
   type AuthenticatedContext,
   AuthService,
@@ -72,6 +73,7 @@ export {
   DEFAULT_MAX_RAW_MEDIA_BYTES,
   loadBackupConfigFromEnv,
   loadServerConfigFromEnv,
+  type MailerConfig,
   MIN_ADMIN_TOKEN_LENGTH,
   PLAN_TIER_PRESETS,
   type S3Config,

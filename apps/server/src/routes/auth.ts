@@ -23,44 +23,52 @@ export function registerAuthRoutes(
 ): void {
   const { config, controlDb, authService, mailer } = deps;
 
-  app.post('/api/v1/auth/challenge', async (req, reply) => {
-    if (!assertCoreHost(req, reply, config, controlDb)) return;
+  app.post(
+    '/api/v1/auth/challenge',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
 
-    const parsed = AuthChallengeRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendZodError(reply, parsed.error);
-      return;
-    }
+      const parsed = AuthChallengeRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
 
-    const challenge = authService.issueChallenge(parsed.data.authDid);
-    return reply.code(200).send(challenge);
-  });
+      const challenge = authService.issueChallenge(parsed.data.authDid);
+      return reply.code(200).send(challenge);
+    },
+  );
 
-  app.post('/api/v1/auth/verify', async (req, reply) => {
-    if (!assertCoreHost(req, reply, config, controlDb)) return;
+  app.post(
+    '/api/v1/auth/verify',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
 
-    const parsed = AuthVerifyRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendZodError(reply, parsed.error);
-      return;
-    }
+      const parsed = AuthVerifyRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
 
-    const result = authService.verifyChallenge(parsed.data);
-    if (!result.ok) {
-      return reply.code(result.status).send({
-        code: result.code,
-        message: result.message,
+      const result = authService.verifyChallenge(parsed.data);
+      if (!result.ok) {
+        return reply.code(result.status).send({
+          code: result.code,
+          message: result.message,
+        });
+      }
+
+      return reply.code(200).send({
+        token: result.token,
+        accountId: result.accountId,
+        authDid: result.authDid,
+        mode: result.mode,
+        expiresAt: result.expiresAt,
       });
-    }
-
-    return reply.code(200).send({
-      token: result.token,
-      accountId: result.accountId,
-      authDid: result.authDid,
-      mode: result.mode,
-      expiresAt: result.expiresAt,
-    });
-  });
+    },
+  );
 
   app.post('/api/v1/auth/logout', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
@@ -73,46 +81,54 @@ export function registerAuthRoutes(
 
   // --- Optional Custodial / Recovery Shim Routes ---
 
-  app.post('/api/v1/custody/magic-link', async (req, reply) => {
-    if (!assertCoreHost(req, reply, config, controlDb)) return;
+  app.post(
+    '/api/v1/custody/magic-link',
+    { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
 
-    const parsed = CustodyMagicLinkRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendZodError(reply, parsed.error);
-      return;
-    }
+      const parsed = CustodyMagicLinkRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
 
-    const res = await authService.requestMagicLink(parsed.data.email);
-    return reply.code(200).send(res);
-  });
+      const res = await authService.requestMagicLink(parsed.data.email);
+      return reply.code(200).send(res);
+    },
+  );
 
-  app.post('/api/v1/custody/verify', async (req, reply) => {
-    if (!assertCoreHost(req, reply, config, controlDb)) return;
+  app.post(
+    '/api/v1/custody/verify',
+    { config: { rateLimit: { max: 15, timeWindow: '1 minute' } } },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
 
-    const parsed = CustodyVerifyRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      sendZodError(reply, parsed.error);
-      return;
-    }
+      const parsed = CustodyVerifyRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
 
-    const result = authService.verifyMagicLink(parsed.data);
-    if (!result.ok) {
-      return reply.code(result.status).send({
-        code: result.code,
-        message: result.message,
+      const result = authService.verifyMagicLink(parsed.data);
+      if (!result.ok) {
+        return reply.code(result.status).send({
+          code: result.code,
+          message: result.message,
+        });
+      }
+
+      return reply.code(200).send({
+        token: result.token,
+        accountId: result.accountId,
+        authDid: result.authDid,
+        custodialDid: result.custodialDid,
+        expiresAt: result.expiresAt,
+        ...(result.mnemonic ? { mnemonic: result.mnemonic } : {}),
+        ...(result.pinWrappedVault ? { pinWrappedVault: result.pinWrappedVault } : {}),
       });
-    }
-
-    return reply.code(200).send({
-      token: result.token,
-      accountId: result.accountId,
-      authDid: result.authDid,
-      custodialDid: result.custodialDid,
-      expiresAt: result.expiresAt,
-      ...(result.mnemonic ? { mnemonic: result.mnemonic } : {}),
-      ...(result.pinWrappedVault ? { pinWrappedVault: result.pinWrappedVault } : {}),
-    });
-  });
+    },
+  );
 
   app.post('/api/v1/custody/vault', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;

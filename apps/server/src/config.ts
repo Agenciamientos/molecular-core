@@ -13,6 +13,14 @@ export interface S3Config {
   accessKeyId: string;
   secretAccessKey: string;
   forcePathStyle?: boolean;
+  /** Optional canned ACL (e.g. 'public-read' for DigitalOcean Spaces public media buckets). */
+  acl?: 'public-read' | 'private';
+}
+
+export interface MailerConfig {
+  provider: 'resend';
+  apiKey: string;
+  from: string;
 }
 
 export interface VapidConfig {
@@ -79,6 +87,7 @@ export interface ServerConfig {
   allowEncryptedBlobUploads: boolean;
   vapid?: VapidConfig;
   s3?: S3Config;
+  mailer?: MailerConfig;
   botChallenge: BotChallengeConfig;
   /** Optional network-isolated Agency Admin listener (enabled only when configured). */
   admin?: AdminConfig;
@@ -186,6 +195,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     allowEncryptedBlobUploads: overrides.allowEncryptedBlobUploads ?? false,
     vapid: overrides.vapid,
     s3: overrides.s3,
+    mailer: overrides.mailer,
     botChallenge: overrides.botChallenge ?? {
       mode: 'pow',
       powDifficulty: 14,
@@ -275,6 +285,10 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
         }
       : undefined;
 
+  const s3AclRaw = env.MOLECULAR_S3_ACL?.trim();
+  const s3Acl: S3Config['acl'] =
+    s3AclRaw === 'public-read' || s3AclRaw === 'private' ? s3AclRaw : undefined;
+
   const s3 =
     env.MOLECULAR_S3_BUCKET && env.MOLECULAR_S3_ACCESS_KEY_ID && env.MOLECULAR_S3_SECRET_ACCESS_KEY
       ? {
@@ -284,6 +298,16 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
           accessKeyId: env.MOLECULAR_S3_ACCESS_KEY_ID,
           secretAccessKey: env.MOLECULAR_S3_SECRET_ACCESS_KEY,
           forcePathStyle: env.MOLECULAR_S3_FORCE_PATH_STYLE === 'true',
+          ...(s3Acl ? { acl: s3Acl } : {}),
+        }
+      : undefined;
+
+  const mailer: MailerConfig | undefined =
+    env.MOLECULAR_RESEND_API_KEY?.trim() && env.MOLECULAR_MAIL_FROM?.trim()
+      ? {
+          provider: 'resend',
+          apiKey: env.MOLECULAR_RESEND_API_KEY.trim(),
+          from: env.MOLECULAR_MAIL_FROM.trim(),
         }
       : undefined;
 
@@ -336,6 +360,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
     vapid,
     s3,
+    mailer,
     botChallenge: {
       mode: botMode,
       powDifficulty: env.MOLECULAR_POW_DIFFICULTY

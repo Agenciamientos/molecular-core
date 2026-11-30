@@ -21,9 +21,11 @@ export interface ObjectStorageAdapter {
 export class S3ObjectStorageAdapter implements ObjectStorageAdapter {
   private readonly client: S3Client;
   private readonly bucket: string;
+  private readonly acl?: 'public-read' | 'private';
 
   constructor(config: S3Config) {
     this.bucket = config.bucket;
+    this.acl = config.acl;
     this.client = new S3Client({
       region: config.region,
       ...(config.endpoint ? { endpoint: config.endpoint } : {}),
@@ -48,6 +50,7 @@ export class S3ObjectStorageAdapter implements ObjectStorageAdapter {
         Body: options.bytes,
         ContentType: options.contentType,
         CacheControl: options.cacheControl ?? 'public, max-age=31536000, immutable',
+        ...(this.acl ? { ACL: this.acl } : {}),
       }),
     );
   }

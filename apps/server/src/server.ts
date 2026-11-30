@@ -8,6 +8,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 
 import { createAdminServer } from './admin/server.js';
 import { AdminService } from './admin/service.js';
+import { ResendMailer } from './auth/resend-mailer.js';
 import { AuthService, type Mailer, MemoryMailer } from './auth/service.js';
 import { BackupService } from './backup/service.js';
 import type { BackupStorageAdapter } from './backup/storage.js';
@@ -76,7 +77,15 @@ export async function createMolecularServer(
     controlDb,
   });
 
-  const mailer = options.mailer ?? new MemoryMailer();
+  const mailer =
+    options.mailer ??
+    (config.mailer?.provider === 'resend'
+      ? new ResendMailer({
+          apiKey: config.mailer.apiKey,
+          from: config.mailer.from,
+          appBaseUrl: config.publicBaseUrl,
+        })
+      : new MemoryMailer());
   const authService = new AuthService({ db: controlDb, config, mailer });
   const pushSender = options.pushSender ?? new WebPushSender(config.vapid);
   const objectStorage =
@@ -98,8 +107,49 @@ export async function createMolecularServer(
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   });
 
+  let publicOrigin: string | null = null;
+  try {
+    publicOrigin = new URL(config.publicBaseUrl).origin.toLowerCase();
+  } catch {
+    publicOrigin = null;
+  }
+
+  const isAllowedCorsOrigin = (origin: string | undefined): boolean => {
+    if (!origin) {
+      return true;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(origin);
+    } catch {
+      return false;
+    }
+    const normalizedOrigin = parsed.origin.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (publicOrigin && normalizedOrigin === publicOrigin) {
+      return true;
+    }
+    if (
+      host === config.coreDomain ||
+      host === `api.${config.coreDomain}` ||
+      host === `sync.${config.coreDomain}` ||
+      host.endsWith(`.${config.storefrontDomain}`)
+    ) {
+      return true;
+    }
+    if (
+      config.enableDevHelpers &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '[::1]')
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   await app.register(cors, {
-    origin: true,
+    origin: (origin, cb) => {
+      cb(null, isAllowedCorsOrigin(origin));
+    },
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   });
 
