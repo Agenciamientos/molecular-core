@@ -1,5 +1,6 @@
 import type { SpaceClient } from '@molecular/core';
 import {
+  AuthorRefSchema,
   isValidEd25519DidKey,
   SafeHttpsUrlSchema,
   type SpaceChangeEvent,
@@ -25,6 +26,7 @@ export const FeedPostInputSchema = z.object({
   replyToId: z.string().min(1).max(120).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
   authorLabel: z.string().trim().min(1).max(80).optional(),
+  author: AuthorRefSchema.optional(),
   images: z.array(FeedPostImageSchema).max(4).optional(),
 });
 export type FeedPostInput = z.infer<typeof FeedPostInputSchema>;
@@ -33,6 +35,7 @@ export const FeedPostRecordSchema = z.object({
   id: z.string().min(1),
   authorDid: DidKeySchema,
   authorLabel: z.string().optional(),
+  author: AuthorRefSchema.optional(),
   title: z.string().min(1).max(160).optional(),
   text: z.string().min(1),
   replyToId: z.string().optional(),
@@ -94,6 +97,7 @@ export class FeedApp {
       id,
       authorDid: this.space.actor.did,
       ...(validated.authorLabel ? { authorLabel: validated.authorLabel } : {}),
+      ...(validated.author ? { author: validated.author } : {}),
       ...(validated.title ? { title: validated.title } : {}),
       text: validated.text,
       ...(validated.replyToId ? { replyToId: validated.replyToId } : {}),

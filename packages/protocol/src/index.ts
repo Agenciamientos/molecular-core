@@ -6,6 +6,13 @@ export {
   verifyPersonaLinkAttestation,
 } from './identity/attestation.js';
 export {
+  type AuthorRef,
+  AuthorRefSchema,
+  formatAuthorHandle,
+  formatShortDid,
+  HandleSlugSchema,
+} from './identity/author-ref.js';
+export {
   createRootMnemonic,
   deriveBillingAuthKey,
   derivePersonaKeyPair,

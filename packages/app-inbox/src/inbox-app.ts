@@ -1,5 +1,6 @@
 import type { SpaceClient } from '@molecular/core';
 import {
+  AuthorRefSchema,
   type DropBoxEnvelope,
   type DropBoxInnerPayload,
   isValidEd25519DidKey,
@@ -33,6 +34,7 @@ export const InboxMessageBodySchema = z.object({
   threadId: z.string().min(1).max(120).optional(),
   inReplyTo: z.string().min(1).max(120).optional(),
   senderName: z.string().trim().min(1).max(120).optional(),
+  author: AuthorRefSchema.optional(),
 });
 export type InboxMessageBody = z.infer<typeof InboxMessageBodySchema>;
 
@@ -42,6 +44,7 @@ export const InboxMessageRecordSchema = z.object({
   inReplyTo: z.string().optional(),
   senderDid: DidKeySchema.nullable(),
   senderName: z.string().optional(),
+  author: AuthorRefSchema.optional(),
   replyTo: InboxReplyToSchema.optional(),
   subject: z.string().min(1),
   body: z.string().min(1),
@@ -132,6 +135,7 @@ export class InboxApp {
       ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}),
       senderDid: payload.senderDid,
       ...(body.senderName ? { senderName: body.senderName } : {}),
+      ...(body.author ? { author: body.author } : {}),
       ...(replyTo ? { replyTo } : {}),
       subject: body.subject,
       body: body.body,
