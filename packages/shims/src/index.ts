@@ -91,6 +91,23 @@ export {
 // Media upload broker shim
 export { HttpMediaShim, type HttpMediaShimOptions } from './media/http-media-shim.js';
 
+// External App UCAN Delegation SDK (Stage 7)
+export {
+  type AppAuthorizationGrant,
+  AppAuthorizationGrantSchema,
+  type AppAuthorizationRequest,
+  AppAuthorizationRequestSchema,
+  buildVaultAuthorizeUrl,
+  encodeVaultErrorFragment,
+  encodeVaultGrantFragment,
+  ExternalAppCapabilityGrantSchema,
+  extractAppIdsFromCaps,
+  isAllowedAppRedirectOrigin,
+  type ParsedVaultGrantFragment,
+  parseVaultAuthorizeParams,
+  parseVaultGrantFragment,
+} from './app-delegation/vault-delegation.js';
+
 // Bundle factory
 export {
   createWeb2Shims,

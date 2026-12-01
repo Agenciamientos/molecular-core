@@ -58,6 +58,7 @@ export {
   CapabilityTokenSchema,
   type CapabilityVerificationResult,
   grantCovers,
+  isPathCoveredByCapabilities,
   issueCapabilityToken,
   roleToCapabilities,
   type SpaceRole,

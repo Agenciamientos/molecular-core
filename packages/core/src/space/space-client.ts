@@ -75,8 +75,10 @@ export interface AddMemberOptions {
   targetDid: string;
   targetX25519PublicKey: Uint8Array;
   role: SpaceRole;
-  kind?: 'persona' | 'device' | 'custodial';
+  kind?: 'persona' | 'device' | 'custodial' | 'app';
   allowedApps?: string[];
+  appLabel?: string;
+  appOrigin?: string;
   /** Existing active recipients who should also receive the rotated epoch key. */
   recipients: EpochKeyRecipient[];
   signers?: Ed25519KeyPair[];
@@ -465,6 +467,8 @@ export class SpaceClient {
           ...(options.allowedApps && options.allowedApps.length > 0
             ? { allowedApps: options.allowedApps }
             : {}),
+          ...(options.appLabel ? { appLabel: options.appLabel } : {}),
+          ...(options.appOrigin ? { appOrigin: options.appOrigin } : {}),
         },
         timestamp,
       },

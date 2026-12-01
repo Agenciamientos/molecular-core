@@ -89,6 +89,12 @@ export interface ServerConfig {
   allowEncryptedBlobUploads: boolean;
   /** Optional contact email displayed as a "Report abuse" footer link on public storefronts. */
   abuseContactEmail?: string;
+  /**
+   * Optional explicit allowlist of external app origins (e.g. "https://tasks.molpub.online")
+   * permitted to connect to UCAN-authenticated `/ws/sync` and CORS endpoints.
+   * When unset, any HTTPS origin presenting a valid cryptographic UCAN is accepted.
+   */
+  allowedAppOrigins?: string[];
   vapid?: VapidConfig;
   s3?: S3Config;
   mailer?: MailerConfig;
@@ -367,6 +373,14 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
   const abuseContactEmail =
     abuseEmailRaw && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(abuseEmailRaw) ? abuseEmailRaw : undefined;
 
+  const allowedAppOriginsRaw = env.MOLECULAR_ALLOWED_APP_ORIGINS?.trim();
+  const allowedAppOrigins = allowedAppOriginsRaw
+    ? allowedAppOriginsRaw
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length > 0)
+    : undefined;
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port,
@@ -379,6 +393,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     vaultKeyId: env.MOLECULAR_VAULT_KEY_ID ?? 'kek-v1',
     handleReservationDays,
     abuseContactEmail,
+    allowedAppOrigins,
     allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || enableDevHelpers,
     enableDevHelpers,
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',

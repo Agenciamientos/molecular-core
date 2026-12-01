@@ -1060,4 +1060,115 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
       }),
     ).rejects.toThrow(/revoked/i);
   });
+
+  it('enforces path-scoped UCAN app delegation, rejects out-of-scope writes, and revokes connected apps (Stage 7)', async () => {
+    const { baseUrl } = await startTestServer({ botMode: 'none' });
+
+    const ownerSteward = generateEd25519KeyPair();
+    const ownerStewardX25519 = generateX25519KeyPair();
+    const spaceKey = generateEd25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const ownerHttp = new ShimHttpClient({ baseUrl });
+    const identity = new SovereignIdentityShim({ httpClient: ownerHttp });
+    await identity.unlock();
+
+    const ownerRelay = new WebSocketRelaySyncShim({ httpClient: ownerHttp });
+    await ownerRelay.registerSpace({ spaceDid: spaceKey.did });
+
+    const ownerStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: ownerSteward,
+    });
+    const ownerClient = await SpaceClient.createSpace({
+      store: ownerStore,
+      spaceKeyPair: spaceKey,
+      initialSteward: ownerSteward,
+      initialStewardX25519: ownerStewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    // External subdomain app generates its own isolated keypair
+    const appSign = generateEd25519KeyPair();
+    const appX25519 = generateX25519KeyPair();
+
+    await ownerClient.addMember({
+      targetDid: appSign.did,
+      targetX25519PublicKey: appX25519.publicKey,
+      role: 'member',
+      kind: 'app',
+      allowedApps: ['tasks'],
+      appLabel: 'Shared Tasks',
+      appOrigin: 'https://tasks.molpub.online',
+      recipients: [{ did: ownerSteward.did, x25519PublicKey: ownerStewardX25519.publicKey }],
+    });
+
+    const ownerTransport = await ownerRelay.connect([spaceKey.did]);
+    await ownerStore.sync(ownerTransport);
+
+    // Mint scoped UCAN limited strictly to app:tasks
+    const appCap = issueCapabilityToken({
+      issuer: ownerSteward,
+      audienceDid: appSign.did,
+      spaceDid: spaceKey.did,
+      caps: [
+        { with: 'app:tasks', can: 'app/read' },
+        { with: 'app:tasks', can: 'app/write' },
+      ],
+      exp: Date.now() + 5 * 60 * 1000,
+    });
+
+    // External app connects with zero account cookie/bearer token
+    const appHttp = new ShimHttpClient({ baseUrl });
+    const appRelay = new WebSocketRelaySyncShim({ httpClient: appHttp });
+    const appTransport = await appRelay.connectWithCapability({
+      spaceDid: spaceKey.did,
+      capability: appCap,
+      actor: appSign,
+    });
+
+    const appStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: appSign });
+    const appClient = new SpaceClient({
+      store: appStore,
+      actor: appSign,
+      actorX25519: appX25519,
+    });
+    await appStore.sync(appTransport);
+
+    // 1. Authorized write inside /apps/tasks succeeds and owner can decrypt it
+    await appClient.putAppJson('tasks', 'task-1', { title: 'Ship Stage 7', done: false }, 'private');
+    await appStore.sync(appTransport);
+
+    await ownerStore.sync(ownerTransport);
+    const readByOwner = await ownerClient.getAppJson<{ title: string; done: boolean }>(
+      'tasks',
+      'task-1',
+      'private',
+    );
+    expect(readByOwner).toEqual({ title: 'Ship Stage 7', done: false });
+
+    // 2. Out-of-scope write to /apps/inbox is REJECTED by server UCAN path enforcement
+    await appStore.put('/apps/inbox/hijack', utf8ToBytes('{"evil":true}'), {
+      authorDid: appSign.did,
+    });
+    await expect(appStore.sync(appTransport)).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+    await appRelay.disconnect();
+
+    // 3. Revoking the connected app in /_meta/control immediately blocks future auth_cap
+    await ownerClient.revokeMember({
+      targetDid: appSign.did,
+      reason: 'app-revoked',
+      remainingRecipients: [{ did: ownerSteward.did, x25519PublicKey: ownerStewardX25519.publicKey }],
+    });
+    await ownerStore.sync(ownerTransport);
+    await ownerRelay.disconnect();
+
+    await expect(
+      appRelay.connectWithCapability({
+        spaceDid: spaceKey.did,
+        capability: appCap,
+        actor: appSign,
+      }),
+    ).rejects.toThrow(/revoked/i);
+  });
 });

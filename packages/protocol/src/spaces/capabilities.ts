@@ -170,6 +170,36 @@ export function grantCovers(parent: CapabilityGrant, child: CapabilityGrant): bo
   return resourceCovers(parent.with, child.with) && actionCovers(parent.can, child.can);
 }
 
+/**
+ * Checks whether a Space entry path (e.g. `/apps/tasks/item-1` or `/_meta/control/0001`)
+ * is authorized by a UCAN capability grant list for the requested action.
+ */
+export function isPathCoveredByCapabilities(
+  entryPath: string,
+  caps: readonly CapabilityGrant[],
+  action: 'app/read' | 'app/write' = 'app/write',
+): boolean {
+  if (entryPath.startsWith('/_meta/control')) {
+    return caps.some(
+      (g) => g.with === 'space' && (g.can === 'space/govern' || g.can === '*'),
+    );
+  }
+  if (entryPath.startsWith('/apps/')) {
+    const rel = entryPath.slice('/apps/'.length);
+    if (!rel) {
+      return false;
+    }
+    const childGrant: CapabilityGrant = {
+      with: `app:${rel}`,
+      can: action,
+    };
+    return caps.some((g) => grantCovers(g, childGrant));
+  }
+  return caps.some(
+    (g) => g.with === 'space' && (g.can === 'space/govern' || g.can === '*'),
+  );
+}
+
 export interface VerifyCapabilityOptions {
   expectedSpaceDid: string;
   /** Optional set of trusted root issuer DIDs in addition to expectedSpaceDid (e.g. active stewards). */

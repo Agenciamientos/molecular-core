@@ -5,9 +5,11 @@ import { EntryDriverKvStore } from '@earthstar/willow';
 import { createMolecularWillowSchemes, WillowSpaceStore } from '@molecular/core';
 import {
   bytesToUtf8,
+  type CapabilityGrant,
   type ControlEvent,
   ControlEventSchema,
   fromBase64Url,
+  isPathCoveredByCapabilities,
   type MaterializedSpaceState,
   replayControlLog,
 } from '@molecular/protocol';
@@ -187,9 +189,10 @@ export class SpaceStoreManager {
     spaceDid: string,
     accountId: string,
     archiveBytes: Uint8Array,
+    capabilityCaps?: readonly CapabilityGrant[],
   ): Promise<IngestArchiveResult> {
     return this.withSpaceLock(spaceDid, () =>
-      this.ingestArchiveWithQuotaUnlocked(spaceDid, accountId, archiveBytes),
+      this.ingestArchiveWithQuotaUnlocked(spaceDid, accountId, archiveBytes, capabilityCaps),
     );
   }
 
@@ -197,6 +200,7 @@ export class SpaceStoreManager {
     spaceDid: string,
     accountId: string,
     archiveBytes: Uint8Array,
+    capabilityCaps?: readonly CapabilityGrant[],
   ): Promise<IngestArchiveResult> {
     const spaceRow = this.controlDb.findSpaceByDid(spaceDid);
     if (!spaceRow || spaceRow.account_id !== accountId || spaceRow.status !== 'active') {
@@ -324,6 +328,17 @@ export class SpaceStoreManager {
             ok: false,
             code: 'UNAUTHORIZED_WRITER',
             message: `Writer ${record.subspaceDid} is not an active authorized member of ${spaceDid}.`,
+          };
+        }
+
+        if (
+          capabilityCaps &&
+          !isPathCoveredByCapabilities(record.path, capabilityCaps, 'app/write')
+        ) {
+          return {
+            ok: false,
+            code: 'UNAUTHORIZED_WRITER',
+            message: `Capability token does not authorize writes to path "${record.path}".`,
           };
         }
       }

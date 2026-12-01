@@ -1,4 +1,5 @@
 import {
+  type CapabilityGrant,
   decodeEd25519DidKey,
   fromBase64Url,
   toBase64Url,
@@ -23,6 +24,8 @@ const CAP_AUTH_CLOCK_SKEW_MS = 5 * 60 * 1000;
 interface SpaceSubscription {
   hostAccountId: string;
   canWrite: boolean;
+  /** Present for UCAN-authenticated (`auth_cap`) peers; enforced per path on sync_push. */
+  caps?: readonly CapabilityGrant[];
 }
 
 interface WsSessionContext {
@@ -80,6 +83,45 @@ export function registerSyncWsRoute(
       });
       socket.close(1008, 'Forbidden host');
       return;
+    }
+
+    // Optional explicit origin allowlist for external UCAN apps (MOLECULAR_ALLOWED_APP_ORIGINS)
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader && config.allowedAppOrigins && config.allowedAppOrigins.length > 0) {
+      let originAllowed = false;
+      try {
+        const parsedOrigin = new URL(originHeader);
+        const normalizedOrigin = parsedOrigin.origin.toLowerCase();
+        const originHost = parsedOrigin.hostname.toLowerCase();
+        const publicOrigin = (() => {
+          try {
+            return new URL(config.publicBaseUrl).origin.toLowerCase();
+          } catch {
+            return null;
+          }
+        })();
+        if (
+          (publicOrigin && normalizedOrigin === publicOrigin) ||
+          originHost === config.coreDomain ||
+          originHost.endsWith(`.${config.coreDomain}`) ||
+          config.allowedAppOrigins.includes(normalizedOrigin) ||
+          (config.enableDevHelpers &&
+            (originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '[::1]'))
+        ) {
+          originAllowed = true;
+        }
+      } catch {
+        originAllowed = false;
+      }
+      if (!originAllowed) {
+        sendFrame(socket, {
+          type: 'error',
+          code: 'FORBIDDEN_ORIGIN',
+          message: 'WebSocket sync origin is not permitted by MOLECULAR_ALLOWED_APP_ORIGINS.',
+        });
+        socket.close(1008, 'Forbidden origin');
+        return;
+      }
     }
 
     let session: WsSessionContext | null = null;
@@ -338,6 +380,7 @@ export function registerSyncWsRoute(
           subscribedSpaces.set(frame.spaceDid, {
             hostAccountId: space.account_id,
             canWrite,
+            caps: frame.capability.caps,
           });
           let set = peersBySpace.get(frame.spaceDid);
           if (!set) {
@@ -428,6 +471,7 @@ export function registerSyncWsRoute(
             frame.spaceDid,
             subscription.hostAccountId,
             archiveBytes,
+            subscription.caps,
           );
 
           if (!result.ok) {

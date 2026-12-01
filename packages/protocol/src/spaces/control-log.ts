@@ -37,8 +37,10 @@ export const SpaceGenesisPayloadSchema = z.object({
 export const MemberAddPayloadSchema = z.object({
   targetDid: DidKeySchema,
   role: SpaceRoleSchema,
-  kind: z.enum(['persona', 'device', 'custodial']).default('persona'),
+  kind: z.enum(['persona', 'device', 'custodial', 'app']).default('persona'),
   allowedApps: z.array(z.string().min(1)).optional(),
+  appLabel: z.string().trim().min(1).max(80).optional(),
+  appOrigin: z.string().trim().min(1).max(256).optional(),
 });
 
 export const MemberRevokePayloadSchema = z.object({
@@ -104,8 +106,10 @@ export type UnsignedControlEvent = Omit<ControlEvent, 'signatures'>;
 export interface SpaceMemberRecord {
   did: string;
   role: SpaceRole;
-  kind: 'persona' | 'device' | 'custodial';
+  kind: 'persona' | 'device' | 'custodial' | 'app';
   allowedApps?: string[];
+  appLabel?: string;
+  appOrigin?: string;
 }
 
 export interface InstalledAppRecord {
@@ -266,6 +270,8 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
           role: event.payload.role,
           kind: event.payload.kind,
           ...(event.payload.allowedApps ? { allowedApps: event.payload.allowedApps } : {}),
+          ...(event.payload.appLabel ? { appLabel: event.payload.appLabel } : {}),
+          ...(event.payload.appOrigin ? { appOrigin: event.payload.appOrigin } : {}),
         });
         break;
       }

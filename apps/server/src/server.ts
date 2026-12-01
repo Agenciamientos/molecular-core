@@ -138,11 +138,19 @@ export async function createMolecularServer(
     }
     if (
       host === config.coreDomain ||
+      host.endsWith(`.${config.coreDomain}`) ||
       host === `api.${config.coreDomain}` ||
       host === `sync.${config.coreDomain}` ||
       host === config.storefrontDomain ||
       host.endsWith(`.${config.storefrontDomain}`)
     ) {
+      return true;
+    }
+    if (config.allowedAppOrigins && config.allowedAppOrigins.length > 0) {
+      if (config.allowedAppOrigins.includes(normalizedOrigin)) {
+        return true;
+      }
+    } else if (parsed.protocol === 'https:') {
       return true;
     }
     if (
