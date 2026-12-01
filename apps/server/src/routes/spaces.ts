@@ -584,6 +584,10 @@ export function registerSpaceRoutes(
 
     const activeLease = controlDb.findActiveHandleLease(handle, nowIso);
     if (activeLease && activeLease.status !== 'released') {
+      const targetSpaceDid = activeLease.target_space_did;
+      const state = targetSpaceDid
+        ? await spaceStoreManager.loadMaterializedControlState(targetSpaceDid).catch(() => null)
+        : null;
       return reply.code(200).send({
         handle,
         domain: config.storefrontDomain,
@@ -591,10 +595,27 @@ export function registerSpaceRoutes(
         status: activeLease.status,
         kind: activeLease.kind,
         receipt: handleRegistrySigner.signLease(activeLease),
+        ...(targetSpaceDid ? { spaceDid: targetSpaceDid } : {}),
+        ...(state?.dropboxPubKey ? { dropboxPubKey: state.dropboxPubKey } : {}),
       });
     }
 
-    if (controlDb.findSpaceBySubdomain(handle) || controlDb.findHandleAlias(handle)) {
+    const directSpace = controlDb.findSpaceBySubdomain(handle);
+    if (directSpace && directSpace.status === 'active') {
+      const state = await spaceStoreManager
+        .loadMaterializedControlState(directSpace.space_did)
+        .catch(() => null);
+      return reply.code(200).send({
+        handle,
+        domain: config.storefrontDomain,
+        available: false,
+        status: 'active',
+        spaceDid: directSpace.space_did,
+        ...(state?.dropboxPubKey ? { dropboxPubKey: state.dropboxPubKey } : {}),
+      });
+    }
+
+    if (directSpace || controlDb.findHandleAlias(handle)) {
       return reply.code(200).send({
         handle,
         domain: config.storefrontDomain,

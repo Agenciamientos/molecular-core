@@ -67,6 +67,8 @@ export interface ServerConfig {
   coreDomain: string;
   storefrontDomain: string;
   publicBaseUrl: string;
+  /** Optional Vault PWA base URL (defaults to http://localhost:5173 in dev mode, or publicBaseUrl). */
+  appBaseUrl?: string;
   cdnBaseUrl: string;
   dataDir: string;
   controlDbPath: string;
@@ -355,6 +357,8 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
   const port = env.PORT ? Number.parseInt(env.PORT, 10) : 3000;
   const publicBaseUrl =
     env.MOLECULAR_PUBLIC_BASE_URL ?? (enableDevHelpers ? `http://127.0.0.1:${port}` : undefined);
+  const appBaseUrl =
+    env.MOLECULAR_APP_BASE_URL?.trim() || (enableDevHelpers ? 'http://localhost:5173' : undefined);
   const cdnBaseUrl =
     env.MOLECULAR_CDN_BASE_URL ??
     (enableDevHelpers && !s3 && publicBaseUrl
@@ -387,6 +391,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     coreDomain: env.MOLECULAR_CORE_DOMAIN ?? 'app.localhost',
     storefrontDomain: env.MOLECULAR_STOREFRONT_DOMAIN ?? 'sites.localhost',
     publicBaseUrl,
+    appBaseUrl,
     cdnBaseUrl,
     dataDir,
     vaultKek,

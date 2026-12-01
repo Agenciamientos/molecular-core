@@ -188,6 +188,8 @@ export const HandleResolutionResponseSchema = z.object({
   status: z.enum(['available', 'unavailable', 'reserved', 'active', 'grace']),
   kind: HandleLeaseKindSchema.optional(),
   receipt: SignedHandleLeaseReceiptSchema.nullable().optional(),
+  spaceDid: DidKeySchema.optional(),
+  dropboxPubKey: z.string().min(1).max(128).optional(),
 });
 export type HandleResolutionResponse = z.infer<typeof HandleResolutionResponseSchema>;
 
