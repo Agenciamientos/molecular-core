@@ -52,7 +52,21 @@ export {
   type WebPushRegistrationResult,
 } from './runtime/web-push.js';
 
-// WebSocket blind-seeding relay shim
+// WebSocket blind-seeding relay shim & optional WebRTC P2P transport
+export {
+  DEFAULT_WEBRTC_ICE_SERVERS,
+  type RtcDataChannelLike,
+  type RtcIceCandidateInitLike,
+  type RtcIceServerConfig,
+  type RtcPeerConnectionFactory,
+  type RtcPeerConnectionLike,
+  type RtcSessionDescriptionInitLike,
+  WEBRTC_SIGNAL_TOPIC,
+  type WebRtcP2pState,
+  type WebRtcP2pStatus,
+  WebRtcP2pTransport,
+  type WebRtcP2pTransportOptions,
+} from './relay/webrtc-p2p-transport.js';
 export {
   QuotaExceededError,
   type WebSocketFactory,
