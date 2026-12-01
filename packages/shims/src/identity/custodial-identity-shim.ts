@@ -17,6 +17,18 @@ import {
 } from '../wire/schemas.js';
 import { unwrapMnemonicWithPin, wrapMnemonicWithPin } from './pin-vault.js';
 
+export type CustodyVerifyResult = z.infer<typeof CustodyVerifyResponseSchema>;
+
+export class RecoveryPinRequiredError extends Error {
+  public readonly verified: CustodyVerifyResult;
+
+  constructor(verified: CustodyVerifyResult) {
+    super('Recovery vault is PIN-protected; provide your Recovery PIN to unlock.');
+    this.name = 'RecoveryPinRequiredError';
+    this.verified = verified;
+  }
+}
+
 export interface CustodialUnlockCredentials {
   email: string;
   magicToken: string;
@@ -124,18 +136,39 @@ export class CustodialIdentityShim implements IdentityShim {
       },
     );
 
-    let mnemonic: string;
     if (verified.pinWrappedVault) {
       if (!credentials.pin) {
-        throw new Error('Recovery vault is PIN-protected; provide credentials.pin to unlock.');
+        throw new RecoveryPinRequiredError(verified);
       }
-      mnemonic = await unwrapMnemonicWithPin(verified.pinWrappedVault, credentials.pin);
-    } else if (verified.mnemonic) {
-      mnemonic = verified.mnemonic;
-    } else {
+      return this.unlockWithVerifiedVault(verified, credentials.pin);
+    }
+
+    if (!verified.mnemonic) {
       throw new Error('Server returned neither a custodial mnemonic nor a PIN-wrapped vault.');
     }
 
+    return this.finishUnlock(verified, verified.mnemonic);
+  }
+
+  /**
+   * Completes unlock for an already-verified magic-link response whose recovery vault
+   * requires a client-side Recovery PIN (avoids consuming a second magic link).
+   */
+  public async unlockWithVerifiedVault(
+    verified: CustodyVerifyResult,
+    pin: string,
+  ): Promise<UnlockedIdentity> {
+    if (!verified.pinWrappedVault) {
+      throw new Error('Verified response does not contain a PIN-wrapped recovery vault.');
+    }
+    const mnemonic = await unwrapMnemonicWithPin(verified.pinWrappedVault, pin);
+    return this.finishUnlock(verified, mnemonic);
+  }
+
+  private async finishUnlock(
+    verified: CustodyVerifyResult,
+    mnemonic: string,
+  ): Promise<UnlockedIdentity> {
     if (!isValidRootMnemonic(mnemonic)) {
       throw new Error('Unwrapped recovery vault did not contain a valid BIP-39 mnemonic.');
     }

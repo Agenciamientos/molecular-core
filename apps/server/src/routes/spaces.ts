@@ -472,13 +472,6 @@ export function registerSpaceRoutes(
         });
       }
 
-      if (auth.account.plan_tier === 'free') {
-        return reply.code(403).send({
-          code: 'PAID_PLAN_REQUIRED',
-          message: 'Claiming a dedicated vanity subdomain requires a Starter or Pro plan.',
-        });
-      }
-
       if (
         RESERVED_SUBDOMAINS.has(targetHandle) ||
         controlDb.isBlocked('subdomain', targetHandle)
@@ -487,6 +480,48 @@ export function registerSpaceRoutes(
           code: 'SUBDOMAIN_UNAVAILABLE',
           message: `Subdomain "${targetHandle}" is reserved or unavailable.`,
         });
+      }
+
+      if (auth.account.plan_tier === 'free') {
+        if (space.subdomain) {
+          return reply.code(403).send({
+            code: 'PAID_PLAN_REQUIRED',
+            message: 'Claiming a dedicated vanity subdomain requires a Starter or Pro plan.',
+          });
+        }
+        // Allow Free accounts whose Space has no handle yet (e.g. signed in via /login) to claim a free pathed handle.
+        const updated = withTransaction(controlDb.db, () => {
+          const allocated = allocateFreeHandle(targetHandle, controlDb, nowIso);
+          controlDb.db
+            .prepare('UPDATE spaces SET subdomain = ? WHERE space_did = ?')
+            .run(allocated, spaceDid);
+          const canReserveClean =
+            config.handleReservationDays > 0 &&
+            !controlDb.findSpaceBySubdomain(targetHandle) &&
+            !controlDb.findHandleAlias(targetHandle) &&
+            !controlDb.findActiveHandleLease(targetHandle, nowIso) &&
+            controlDb.countActiveReservationsForAccount(auth.account.id, nowIso) <
+              MAX_ACTIVE_FREE_RESERVATIONS_PER_ACCOUNT;
+          if (canReserveClean) {
+            const expiresAt = new Date(
+              nowMs() + config.handleReservationDays * 24 * 60 * 60 * 1000,
+            ).toISOString();
+            controlDb.upsertHandleLease({
+              handle: targetHandle,
+              kind: 'vanity_subdomain',
+              status: 'reserved',
+              ownerAccountId: auth.account.id,
+              ownerDid: auth.account.auth_did,
+              targetSpaceDid: spaceDid,
+              expiresAt,
+              nowIso,
+            });
+          }
+          return controlDb.findSpaceByDid(spaceDid)!;
+        });
+        return reply
+          .code(200)
+          .send(serializeSpace(updated, controlDb, handleRegistrySigner, nowIso));
       }
 
       try {

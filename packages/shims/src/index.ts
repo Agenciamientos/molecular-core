@@ -11,6 +11,8 @@ export {
   CustodialIdentityShim,
   type CustodialIdentityShimOptions,
   type CustodialUnlockCredentials,
+  type CustodyVerifyResult,
+  RecoveryPinRequiredError,
 } from './identity/custodial-identity-shim.js';
 export {
   decryptPairingBundleWithPin,
