@@ -159,6 +159,8 @@ export const SiteDocumentSchema = z.object({
   sections: z.array(StorefrontSectionSchema).max(10).optional(),
   navigation: z.array(StorefrontNavItemSchema).max(8).optional(),
   contactEnabled: z.boolean().default(true),
+  /** Optional toggle to show/hide Services & Booking schedule on the public page (defaults to true when services exist). */
+  bookingsEnabled: z.boolean().optional(),
 });
 export type SiteDocument = z.infer<typeof SiteDocumentSchema>;
 
