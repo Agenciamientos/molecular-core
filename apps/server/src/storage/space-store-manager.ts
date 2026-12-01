@@ -285,6 +285,27 @@ export class SpaceStoreManager {
     const existingEntries = await handle.store.list({ prefix: '/' });
     const existingByPath = new Map(existingEntries.map((e) => [e.path, e]));
 
+    // Include 0-byte tombstones and all subspaces from the full committed archive so
+    // re-echoed historical records/tombstones are never misclassified as new writes.
+    const existingCommittedTsByAuthorPath = new Map<string, number>();
+    try {
+      const currentArchive = JSON.parse(
+        bytesToUtf8(await handle.store.exportArchive()),
+      ) as ArchivePreview;
+      if (Array.isArray(currentArchive.records)) {
+        for (const rec of currentArchive.records) {
+          const key = `${rec.path}\0${rec.subspaceDid}`;
+          const ts = Number(rec.timestamp);
+          const prev = existingCommittedTsByAuthorPath.get(key);
+          if (prev === undefined || ts > prev) {
+            existingCommittedTsByAuthorPath.set(key, ts);
+          }
+        }
+      }
+    } catch {
+      // Fallback to live entries if archive export fails
+    }
+
     let resultingState: MaterializedSpaceState | null = null;
     if (mergedControlByPath.size > 0) {
       const sortedEvents = [...mergedControlByPath.entries()]
@@ -309,8 +330,14 @@ export class SpaceStoreManager {
       }
 
       for (const { record } of decodedRecords) {
-        // Historical entries already committed before a member was revoked remain valid;
-        // enforce active-member authorization strictly on new/updated entries.
+        // Historical entries (including 0-byte tombstones) already committed by the same
+        // author remain valid; enforce active-member & capability scope strictly on new/updated writes.
+        const committedTs = existingCommittedTsByAuthorPath.get(
+          `${record.path}\0${record.subspaceDid}`,
+        );
+        if (committedTs !== undefined && Number(record.timestamp) <= committedTs) {
+          continue;
+        }
         const existing = existingByPath.get(record.path);
         const alreadyCommittedBySameAuthor =
           existing !== undefined &&

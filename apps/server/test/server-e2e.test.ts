@@ -1103,6 +1103,13 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
       recipients: [{ did: ownerSteward.did, x25519PublicKey: ownerStewardX25519.publicKey }],
     });
 
+    // Seed an out-of-scope record and delete it (leaving a 0-byte tombstone) to ensure
+    // re-echoed historical tombstones don't trip scoped UCAN path enforcement.
+    await ownerStore.put('/apps/contact/msg-deleted', utf8ToBytes('{"hi":1}'), {
+      authorDid: ownerSteward.did,
+    });
+    await ownerStore.delete('/apps/contact/msg-deleted');
+
     const ownerTransport = await ownerRelay.connect([spaceKey.did]);
     await ownerStore.sync(ownerTransport);
 
