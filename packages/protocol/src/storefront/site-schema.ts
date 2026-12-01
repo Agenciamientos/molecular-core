@@ -134,7 +134,7 @@ export const StorefrontNavItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type StorefrontNavItem = z.infer<typeof StorefrontNavItemSchema>;
 
-export const STOREFRONT_THEME_IDS = ['classic', 'warm', 'modern', 'dark'] as const;
+export const STOREFRONT_THEME_IDS = ['classic', 'warm', 'modern', 'dark', 'plum', 'mono'] as const;
 export const StorefrontThemeIdSchema = z.enum(STOREFRONT_THEME_IDS);
 export type StorefrontThemeId = z.infer<typeof StorefrontThemeIdSchema>;
 
