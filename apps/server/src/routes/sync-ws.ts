@@ -494,8 +494,7 @@ export function registerSyncWsRoute(
           }
 
           // Send merged server archive back to sender so WillowSpaceStore.sync() converges
-          const mergedArchive = await spaceStoreManager.exportSpaceArchive(frame.spaceDid);
-          const mergedBase64 = toBase64Url(mergedArchive);
+          const mergedBase64 = toBase64Url(result.mergedArchive);
 
           sendFrame(socket, {
             type: 'sync_frame',

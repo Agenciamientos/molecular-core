@@ -45,6 +45,7 @@ export type IngestArchiveResult =
       nvmeUsedBytes: number;
       nvmeLimitBytes: number;
       spaceNvmeBytes: number;
+      mergedArchive: Uint8Array;
     }
   | {
       ok: false;
@@ -473,6 +474,7 @@ export class SpaceStoreManager {
       nvmeUsedBytes: updatedQuota.nvmeUsedBytes,
       nvmeLimitBytes: updatedQuota.nvmeLimitBytes,
       spaceNvmeBytes,
+      mergedArchive: liveArchive,
     };
   }
 

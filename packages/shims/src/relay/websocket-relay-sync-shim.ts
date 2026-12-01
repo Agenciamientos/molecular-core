@@ -106,7 +106,6 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   private socket: WebSocketLike | null = null;
   private connectedSpaceDids: string[] = [];
   private readonly frameListenersBySpace = new Map<string, Set<(frame: Uint8Array) => void>>();
-  private readonly pendingFramesBySpace = new Map<string, Uint8Array[]>();
   private readonly ephemeralListeners = new Map<
     string,
     Set<(bytes: Uint8Array, peerDid?: string) => void>
@@ -387,9 +386,6 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
         for (const listener of listeners) {
           listener(bytes.slice());
         }
-      } else {
-        // Each sync_frame is a full merged Space snapshot; retain only the latest to avoid replaying stale snapshots.
-        this.pendingFramesBySpace.set(frame.spaceDid, [bytes]);
       }
       return;
     }
@@ -447,16 +443,6 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
             this.frameListenersBySpace.set(spaceDid, set);
           }
           set.add(listener);
-
-          const pending = this.pendingFramesBySpace.get(spaceDid);
-          if (pending && pending.length > 0) {
-            while (pending.length > 0) {
-              const queued = pending.shift();
-              if (queued) {
-                listener(queued.slice());
-              }
-            }
-          }
         }
 
         return () => {
@@ -485,6 +471,7 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   }
 
   public async disconnect(): Promise<void> {
+    const hadSocket = this.socket !== null;
     if (this.socket) {
       const ws = this.socket;
       this.socket = null;
@@ -494,9 +481,11 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
         // Ignore already-closed sockets
       }
     }
+    if (hadSocket && this.errorListeners.size > 0) {
+      this.emitTransportError(new Error('WebSocket disconnected before sync completed.'));
+    }
     this.connectedSpaceDids = [];
     this.frameListenersBySpace.clear();
-    this.pendingFramesBySpace.clear();
     this.errorListeners.clear();
   }
 

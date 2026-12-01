@@ -7,6 +7,7 @@ import {
   generateEd25519KeyPair,
   generateX25519KeyPair,
   randomBytes,
+  type SyncTransport,
   toBase64Url,
   type X25519KeyPair,
 } from '@molecular/protocol';
@@ -90,55 +91,113 @@ const appKeys = loadOrCreateAppKeys();
 let activeStore: WillowSpaceStore | null = null;
 let activeClient: SpaceClient | null = null;
 let activeRelay: WebSocketRelaySyncShim | null = null;
+let activeTransport: SyncTransport | null = null;
+let unsubLiveFrame: (() => void) | null = null;
+let unsubLiveError: (() => void) | null = null;
 let activeGrant: AppAuthorizationGrant | null = null;
+let syncInFlight: Promise<void> | null = null;
+
+function detachLiveTransport() {
+  unsubLiveFrame?.();
+  unsubLiveFrame = null;
+  unsubLiveError?.();
+  unsubLiveError = null;
+  activeTransport = null;
+}
 
 async function renderTasks() {
   if (!activeClient) return;
-  const records = await activeClient.listAppJson<TaskItem>(APP_ID, 'private');
-  records.sort((a, b) => b.data.createdAt.localeCompare(a.data.createdAt));
+  try {
+    const records = await activeClient.listAppJson<TaskItem>(APP_ID, 'private');
+    records.sort((a, b) => b.data.createdAt.localeCompare(a.data.createdAt));
 
-  taskListEl.innerHTML = '';
-  for (const rec of records) {
-    const item = rec.data;
-    const li = document.createElement('li');
-    const label = document.createElement('label');
-    label.className = 'row';
-    label.style.cursor = 'pointer';
+    taskListEl.innerHTML = '';
+    for (const rec of records) {
+      const item = rec.data;
+      const li = document.createElement('li');
+      const label = document.createElement('label');
+      label.className = 'row';
+      label.style.cursor = 'pointer';
 
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.checked = item.done;
-    checkbox.addEventListener('change', () => {
-      void toggleTask(item);
-    });
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = item.done;
+      checkbox.addEventListener('change', () => {
+        void toggleTask(item);
+      });
 
-    const span = document.createElement('span');
-    span.textContent = item.title;
-    if (item.done) span.className = 'done';
+      const span = document.createElement('span');
+      span.textContent = item.title;
+      if (item.done) span.className = 'done';
 
-    label.append(checkbox, span);
-    li.append(label);
-    taskListEl.append(li);
+      label.append(checkbox, span);
+      li.append(label);
+      taskListEl.append(li);
+    }
+  } catch {
+    // Wait until initial sync populates the Space control log & epoch key
   }
 }
 
-async function syncNow() {
+async function ensureLiveSync(): Promise<void> {
   if (!activeStore || !activeRelay || !activeGrant) return;
-  showError(null);
-  try {
-    const transport = await activeRelay.connectWithCapability({
-      spaceDid: activeGrant.spaceDid,
-      capability: activeGrant.capability,
-      actor: appKeys.sign,
-    });
+  if (syncInFlight) {
+    return syncInFlight;
+  }
+
+  const task = (async () => {
+    showError(null);
+    syncBtn.disabled = true;
     try {
-      await activeStore.sync(transport);
+      if (activeTransport) {
+        const archive = await activeStore!.exportArchive();
+        try {
+          await activeTransport.send(archive);
+          await renderTasks();
+          return;
+        } catch {
+          detachLiveTransport();
+        }
+      }
+
+      const transport = await activeRelay!.connectWithCapability({
+        spaceDid: activeGrant!.spaceDid,
+        capability: activeGrant!.capability,
+        actor: appKeys.sign,
+      });
+      activeTransport = transport;
+      await activeStore!.sync(transport);
+
+      unsubLiveFrame = transport.onFrame((frame) => {
+        void activeStore
+          ?.importArchive(frame, 'remote')
+          .then(() => renderTasks())
+          .catch(() => {});
+      });
+      unsubLiveError =
+        transport.onError?.((err) => {
+          if (activeTransport === transport) {
+            detachLiveTransport();
+            showError(err.message);
+          }
+        }) ?? null;
+
+      await renderTasks();
+    } catch (err) {
+      detachLiveTransport();
+      showError(err instanceof Error ? err.message : 'Sync failed.');
     } finally {
-      await activeRelay.disconnect();
+      syncBtn.disabled = false;
     }
-    await renderTasks();
-  } catch (err) {
-    showError(err instanceof Error ? err.message : 'Sync failed.');
+  })();
+
+  syncInFlight = task;
+  try {
+    await task;
+  } finally {
+    if (syncInFlight === task) {
+      syncInFlight = null;
+    }
   }
 }
 
@@ -146,7 +205,7 @@ async function toggleTask(item: TaskItem) {
   if (!activeClient) return;
   await activeClient.putAppJson(APP_ID, item.id, { ...item, done: !item.done }, 'private');
   await renderTasks();
-  await syncNow();
+  await ensureLiveSync();
 }
 
 async function activateGrant(grant: AppAuthorizationGrant) {
@@ -169,10 +228,22 @@ async function activateGrant(grant: AppAuthorizationGrant) {
 
   connectPanel.classList.add('hidden');
   appPanel.classList.remove('hidden');
-  statusBadge.textContent = `${grant.spaceLabel ?? grant.spaceDid.slice(0, 18)} · app:${APP_ID}`;
+  statusBadge.textContent = `${grant.spaceLabel ?? grant.spaceDid.slice(0, 18)} · app:${APP_ID} (Live)`;
 
-  await syncNow();
+  await renderTasks();
+  await ensureLiveSync();
 }
+
+window.addEventListener('online', () => {
+  if (activeGrant) {
+    void ensureLiveSync();
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && activeGrant && !activeTransport) {
+    void ensureLiveSync();
+  }
+});
 
 connectBtn.addEventListener('click', () => {
   showError(null);
@@ -196,11 +267,12 @@ connectBtn.addEventListener('click', () => {
 });
 
 syncBtn.addEventListener('click', () => {
-  void syncNow();
+  void ensureLiveSync();
 });
 
 disconnectBtn.addEventListener('click', () => {
   window.localStorage.removeItem(GRANT_STORAGE_KEY);
+  detachLiveTransport();
   activeGrant = null;
   activeClient = null;
   void activeRelay?.disconnect();
@@ -226,7 +298,7 @@ taskForm.addEventListener('submit', (e) => {
   void activeClient
     .putAppJson(APP_ID, item.id, item, 'private')
     .then(() => renderTasks())
-    .then(() => syncNow())
+    .then(() => ensureLiveSync())
     .catch((err) => showError(err instanceof Error ? err.message : 'Failed to add task.'));
 });
 
