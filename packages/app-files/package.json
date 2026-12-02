@@ -1,0 +1,27 @@
+{
+  "name": "@molecular/app-files",
+  "version": "0.1.0",
+  "description": "Permissioned Space P2P file repository (Willow metadata index + browser OPFS P2P Disk + WebRTC chunked transfer).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@molecular/core": "*",
+    "@molecular/protocol": "*",
+    "zod": "^3.24.2"
+  }
+}

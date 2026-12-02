@@ -1,0 +1,35 @@
+export {
+  FILES_CHUNK_REQ_TOPIC,
+  FILES_CHUNK_RES_TOPIC,
+  FILES_PRESENCE_TOPIC,
+  type FileTransferProgress,
+  type P2pFileTransport,
+  SpaceFileTransferEngine,
+  type SpaceFileTransferEngineOptions,
+} from './file-transfer-engine.js';
+export {
+  computeSha256Hex,
+  DEFAULT_FILE_CHUNK_BYTES,
+  DEFAULT_FILES_APP_ID,
+  FILE_RECORD_SCHEMA_URI,
+  type FileRecord,
+  type FileRecordInput,
+  FileRecordInputSchema,
+  FileRecordSchema,
+  FilesApp,
+  type FilesAppOptions,
+  type ListFilesOptions,
+  MAX_FILE_CHUNK_BYTES,
+  MIN_FILE_CHUNK_BYTES,
+  normalizeFolderPath,
+  sanitizeFileName,
+} from './files-app.js';
+export {
+  createDefaultLocalFileStorage,
+  isOpfsSupported,
+  type LocalFileStorage,
+  type LocalFileWriteSession,
+  type LocalStoredFileInfo,
+  MemoryFileStorage,
+  OpfsFileStorage,
+} from './local-file-storage.js';
