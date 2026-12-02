@@ -222,7 +222,9 @@ export class SpaceClient {
 
   public async loadControlEvents(): Promise<ControlEvent[]> {
     const entries = await this.store.list({ prefix: CONTROL_LOG_PREFIX });
-    return entries.map((entry) => ControlEventSchema.parse(JSON.parse(bytesToUtf8(entry.bytes))));
+    return entries
+      .map((entry) => ControlEventSchema.parse(JSON.parse(bytesToUtf8(entry.bytes))))
+      .sort((a, b) => a.seq - b.seq);
   }
 
   public async loadState(): Promise<MaterializedSpaceState> {
