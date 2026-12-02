@@ -57,6 +57,7 @@ export {
 
 // Spec 02 — Spaces, Roles & Capabilities
 export {
+  buildGroupMemberCapabilities,
   type CapabilityAction,
   CapabilityActionSchema,
   type CapabilityGrant,
@@ -65,6 +66,7 @@ export {
   CapabilityTokenSchema,
   type CapabilityVerificationResult,
   grantCovers,
+  type GroupMemberCapabilitiesOptions,
   isPathCoveredByCapabilities,
   issueCapabilityToken,
   roleToCapabilities,

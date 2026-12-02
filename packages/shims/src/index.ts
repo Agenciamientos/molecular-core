@@ -56,6 +56,7 @@ export {
 export {
   DEFAULT_WEBRTC_ICE_SERVERS,
   type RtcDataChannelLike,
+  DEFAULT_MAX_WEBRTC_PEERS,
   type RtcIceCandidateInitLike,
   type RtcIceServerConfig,
   type RtcPeerConnectionFactory,

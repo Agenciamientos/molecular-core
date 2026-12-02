@@ -85,6 +85,24 @@ export interface AddMemberOptions {
   nowIso?: string;
 }
 
+export interface BatchMemberEntry {
+  targetDid: string;
+  targetX25519PublicKey: Uint8Array;
+  role: SpaceRole;
+  kind?: 'persona' | 'device' | 'app';
+  allowedApps?: string[];
+  appLabel?: string;
+  appOrigin?: string;
+}
+
+export interface AddMembersBatchOptions {
+  members: BatchMemberEntry[];
+  /** Existing active recipients who should also receive the single rotated epoch key. */
+  recipients: EpochKeyRecipient[];
+  signers?: Ed25519KeyPair[];
+  nowIso?: string;
+}
+
 export interface RevokeMemberOptions {
   targetDid: string;
   reason?: string;
@@ -480,6 +498,55 @@ export class SpaceClient {
     const mergedRecipients: EpochKeyRecipient[] = [
       ...options.recipients,
       { did: options.targetDid, x25519PublicKey: options.targetX25519PublicKey },
+    ];
+    const rotated = await this.rotateEpochKey(mergedRecipients, signers, timestamp);
+    return {
+      state: rotated.state,
+      epochId: rotated.epochId,
+    };
+  }
+
+  /**
+   * Adds multiple members to `/_meta/control` and performs a single epoch key rotation
+   * for the entire batch (Stage 10b — prevents O(N^2) control-log growth on bulk joins).
+   */
+  public async addMembersBatch(options: AddMembersBatchOptions): Promise<{
+    state: MaterializedSpaceState;
+    epochId: number;
+  }> {
+    if (options.members.length === 0) {
+      const state = await this.loadState();
+      return { state, epochId: state.currentEpochId };
+    }
+    const signers = options.signers ?? [this.actor];
+    const timestamp = options.nowIso ?? new Date().toISOString();
+
+    for (const member of options.members) {
+      await this.appendControlEvent(
+        {
+          type: 'molecular/control/member.add/v1',
+          payload: {
+            targetDid: member.targetDid,
+            role: member.role,
+            kind: member.kind ?? 'persona',
+            ...(member.allowedApps && member.allowedApps.length > 0
+              ? { allowedApps: member.allowedApps }
+              : {}),
+            ...(member.appLabel ? { appLabel: member.appLabel } : {}),
+            ...(member.appOrigin ? { appOrigin: member.appOrigin } : {}),
+          },
+          timestamp,
+        },
+        signers,
+      );
+    }
+
+    const mergedRecipients: EpochKeyRecipient[] = [
+      ...options.recipients,
+      ...options.members.map((m) => ({
+        did: m.targetDid,
+        x25519PublicKey: m.targetX25519PublicKey,
+      })),
     ];
     const rotated = await this.rotateEpochKey(mergedRecipients, signers, timestamp);
     return {

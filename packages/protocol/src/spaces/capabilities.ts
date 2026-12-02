@@ -92,6 +92,60 @@ export function roleToCapabilities(
   return [{ with: target, can: 'app/read' }];
 }
 
+export interface GroupMemberCapabilitiesOptions {
+  role: SpaceRole;
+  memberDid: string;
+  /** App IDs where this member has full `app/write` access (empty = Read-Only). */
+  writeApps?: readonly string[];
+  /** Optional app IDs where this member can only write under `/apps/<appId>/by/<memberDid>/*`. */
+  ownOnlyApps?: readonly string[];
+  /** Allow decrypting Space Drop-Box items (defaults to false for non-stewards). */
+  allowDropboxDecrypt?: boolean;
+}
+
+/**
+ * Builds granular capability grants for a Group Space member (Stage 10b):
+ * - `steward` receives full governance & app wildcard grants.
+ * - `member` / `guest` receive read-only `app:*` baseline plus explicit per-app or
+ *   per-member subpath (`app:<appId>/by/<memberDid>`) write grants.
+ */
+export function buildGroupMemberCapabilities(
+  options: GroupMemberCapabilitiesOptions,
+): CapabilityGrant[] {
+  if (options.role === 'steward') {
+    return roleToCapabilities('steward');
+  }
+
+  const grants: CapabilityGrant[] = [{ with: 'app:*', can: 'app/read' }];
+  if (options.role === 'guest') {
+    return grants;
+  }
+
+  const ownOnlySet = new Set(options.ownOnlyApps ?? []);
+  const seen = new Set<string>();
+  for (const appId of options.writeApps ?? []) {
+    const trimmed = appId.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    if (ownOnlySet.has(trimmed)) {
+      grants.push({ with: `app:${trimmed}/by/${options.memberDid}`, can: 'app/write' });
+    } else {
+      grants.push({ with: `app:${trimmed}`, can: 'app/write' });
+    }
+  }
+  for (const appId of ownOnlySet) {
+    const trimmed = appId.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    grants.push({ with: `app:${trimmed}/by/${options.memberDid}`, can: 'app/write' });
+  }
+
+  if (options.allowDropboxDecrypt) {
+    grants.push({ with: 'dropbox', can: 'dropbox/decrypt' });
+  }
+  return grants;
+}
+
 function unsignedCapabilityBytes(token: Omit<CapabilityToken, 'sig'>): Uint8Array {
   return canonicalJsonBytes({
     version: token.version,

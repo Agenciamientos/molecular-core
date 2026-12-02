@@ -1,6 +1,8 @@
 export {
   type AddMemberOptions,
+  type AddMembersBatchOptions,
   type AuthorizeDeviceOptions,
+  type BatchMemberEntry,
   type CreateSpaceOptions,
   type EpochKeyRecipient,
   type InitialAppSpec,

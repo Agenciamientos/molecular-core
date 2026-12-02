@@ -77,6 +77,8 @@ export interface WebRtcP2pTransportOptions {
   signalTopic?: string;
   /** Optional deterministic peerId (random 12-byte base64url token if omitted). */
   peerId?: string;
+  /** Maximum simultaneous WebRTC peer connections per Space (default: 16). */
+  maxPeers?: number;
   /** Injectable RTCPeerConnection constructor/factory for testing or custom runtimes. */
   rtcPeerConnectionFactory?: RtcPeerConnectionFactory;
   /** Max payload bytes per DataChannel chunk. Default: 16000. */
@@ -224,6 +226,8 @@ function toUint8Array(data: unknown): Uint8Array | null {
  * fallback: if RTCPeerConnection is unavailable or NAT traversal fails, peers remain
  * on the WebSocket relay without errors.
  */
+export const DEFAULT_MAX_WEBRTC_PEERS = 16;
+
 export class WebRtcP2pTransport implements SyncTransport {
   public readonly id: string;
   public readonly kind = 'webrtc' as const;
@@ -234,6 +238,7 @@ export class WebRtcP2pTransport implements SyncTransport {
   private readonly signalTopic: string;
   private readonly rtcFactory: RtcPeerConnectionFactory | null;
   private readonly maxChunkBytes: number;
+  private readonly maxPeers: number;
 
   private readonly peers = new Map<string, PeerEntry>();
   private readonly frameListeners = new Set<(frame: Uint8Array) => void>();
@@ -262,6 +267,7 @@ export class WebRtcP2pTransport implements SyncTransport {
     this.signalTopic = options.signalTopic ?? WEBRTC_SIGNAL_TOPIC;
     this.rtcFactory = options.rtcPeerConnectionFactory ?? defaultRtcPeerConnectionFactory();
     this.maxChunkBytes = Math.max(1024, options.maxChunkBytes ?? DEFAULT_MAX_CHUNK_BYTES);
+    this.maxPeers = Math.max(1, Math.floor(options.maxPeers ?? DEFAULT_MAX_WEBRTC_PEERS));
     this.status = {
       state: this.rtcFactory ? 'idle' : 'unavailable',
       connectedPeerCount: 0,
@@ -500,6 +506,9 @@ export class WebRtcP2pTransport implements SyncTransport {
     if (!this.rtcFactory || this.closed) {
       return null;
     }
+    if (this.peers.size >= this.maxPeers) {
+      return null;
+    }
 
     const pc = this.rtcFactory({ iceServers: this.iceServers });
     const entry: PeerEntry = {
@@ -721,6 +730,9 @@ export class WebRtcP2pTransport implements SyncTransport {
       }
       const existing = this.peers.get(msg.from);
       if (existing && existing.dc?.readyState === 'open') {
+        return;
+      }
+      if (!existing && this.peers.size >= this.maxPeers) {
         return;
       }
       if (!this.isPoliteFor(msg.from)) {
