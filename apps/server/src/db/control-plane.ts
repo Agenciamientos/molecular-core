@@ -50,6 +50,11 @@ export interface SpaceRow {
   nvme_cap_bytes: number | null;
   subdomain: string | null;
   custom_domain: string | null;
+  custom_domain_status: 'pending' | 'verified' | 'failed' | null;
+  custom_domain_verification_token: string | null;
+  custom_domain_verified_at: string | null;
+  custom_domain_last_checked_at: string | null;
+  custom_domain_last_error: string | null;
   custom_template_id: string | null;
   nvme_used_bytes: number;
   s3_used_bytes: number;
@@ -544,7 +549,16 @@ export class ControlPlaneDb {
     withTransaction(this.db, () => {
       this.db
         .prepare(
-          'UPDATE spaces SET subdomain = NULL, custom_domain = NULL, updated_at = ? WHERE space_did = ?',
+          `UPDATE spaces
+              SET subdomain = NULL,
+                  custom_domain = NULL,
+                  custom_domain_status = NULL,
+                  custom_domain_verification_token = NULL,
+                  custom_domain_verified_at = NULL,
+                  custom_domain_last_checked_at = NULL,
+                  custom_domain_last_error = NULL,
+                  updated_at = ?
+            WHERE space_did = ?`,
         )
         .run(now, spaceDid);
       this.db
@@ -554,6 +568,176 @@ export class ControlPlaneDb {
         .run(now, spaceDid);
       this.db.prepare('DELETE FROM handle_aliases WHERE target_space_did = ?').run(spaceDid);
     });
+  }
+
+  public setSpaceCustomDomainPending(options: {
+    spaceDid: string;
+    domain: string;
+    verificationToken: string;
+    nowIso?: string;
+  }): SpaceRow {
+    const now = options.nowIso ?? new Date().toISOString();
+    const normalized = options.domain.trim().toLowerCase();
+    return withTransaction(this.db, () => {
+      const existingOwner = this.findSpaceByCustomDomain(normalized);
+      if (existingOwner && existingOwner.space_did !== options.spaceDid) {
+        const err = new Error(`Custom domain "${normalized}" is already connected to another Space.`) as Error & {
+          code?: string;
+        };
+        err.code = 'CUSTOM_DOMAIN_TAKEN';
+        throw err;
+      }
+
+      const current = this.findSpaceByDid(options.spaceDid);
+      if (!current) {
+        const err = new Error('Space not found.') as Error & { code?: string };
+        err.code = 'SPACE_NOT_FOUND';
+        throw err;
+      }
+
+      // If the same domain is already attached to this space, preserve its token & verified status
+      if (current.custom_domain === normalized) {
+        if (!current.custom_domain_verification_token) {
+          this.db
+            .prepare(
+              `UPDATE spaces
+                  SET custom_domain_verification_token = ?,
+                      custom_domain_status = COALESCE(custom_domain_status, 'pending'),
+                      updated_at = ?
+                WHERE space_did = ?`,
+            )
+            .run(options.verificationToken, now, options.spaceDid);
+        }
+        return this.findSpaceByDid(options.spaceDid)!;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE spaces
+              SET custom_domain = ?,
+                  custom_domain_status = 'pending',
+                  custom_domain_verification_token = ?,
+                  custom_domain_verified_at = NULL,
+                  custom_domain_last_checked_at = NULL,
+                  custom_domain_last_error = NULL,
+                  updated_at = ?
+            WHERE space_did = ?`,
+        )
+        .run(normalized, options.verificationToken, now, options.spaceDid);
+
+      return this.findSpaceByDid(options.spaceDid)!;
+    });
+  }
+
+  public updateSpaceCustomDomainVerification(options: {
+    spaceDid: string;
+    status: 'verified' | 'failed';
+    checkedAtIso: string;
+    verifiedAtIso?: string | null;
+    lastError?: string | null;
+  }): SpaceRow | null {
+    this.db
+      .prepare(
+        `UPDATE spaces
+            SET custom_domain_status = ?,
+                custom_domain_last_checked_at = ?,
+                custom_domain_verified_at = CASE WHEN ? = 'verified' THEN COALESCE(?, custom_domain_verified_at) ELSE NULL END,
+                custom_domain_last_error = ?,
+                updated_at = ?
+          WHERE space_did = ?`,
+      )
+      .run(
+        options.status,
+        options.checkedAtIso,
+        options.status,
+        options.verifiedAtIso ?? null,
+        options.lastError ?? null,
+        options.checkedAtIso,
+        options.spaceDid,
+      );
+    return this.findSpaceByDid(options.spaceDid);
+  }
+
+  public setSpaceCustomDomainAdmin(options: {
+    spaceDid: string;
+    domain: string | null;
+    verified: boolean;
+    verificationToken?: string | null;
+    nowIso?: string;
+  }): SpaceRow {
+    const now = options.nowIso ?? new Date().toISOString();
+    return withTransaction(this.db, () => {
+      const current = this.findSpaceByDid(options.spaceDid);
+      if (!current) {
+        const err = new Error('Space not found.') as Error & { code?: string };
+        err.code = 'SPACE_NOT_FOUND';
+        throw err;
+      }
+
+      if (options.domain === null) {
+        this.db
+          .prepare(
+            `UPDATE spaces
+                SET custom_domain = NULL,
+                    custom_domain_status = NULL,
+                    custom_domain_verification_token = NULL,
+                    custom_domain_verified_at = NULL,
+                    custom_domain_last_checked_at = NULL,
+                    custom_domain_last_error = NULL,
+                    updated_at = ?
+              WHERE space_did = ?`,
+          )
+          .run(now, options.spaceDid);
+        return this.findSpaceByDid(options.spaceDid)!;
+      }
+
+      const normalized = options.domain.trim().toLowerCase();
+      const existingOwner = this.findSpaceByCustomDomain(normalized);
+      if (existingOwner && existingOwner.space_did !== options.spaceDid) {
+        const err = new Error(`Custom domain "${normalized}" is already connected to another Space.`) as Error & {
+          code?: string;
+        };
+        err.code = 'CUSTOM_DOMAIN_TAKEN';
+        throw err;
+      }
+
+      const status = options.verified ? 'verified' : 'pending';
+      const verifiedAt = options.verified ? now : null;
+      const token = options.verificationToken ?? current.custom_domain_verification_token ?? null;
+
+      this.db
+        .prepare(
+          `UPDATE spaces
+              SET custom_domain = ?,
+                  custom_domain_status = ?,
+                  custom_domain_verification_token = ?,
+                  custom_domain_verified_at = ?,
+                  custom_domain_last_checked_at = ?,
+                  custom_domain_last_error = NULL,
+                  updated_at = ?
+            WHERE space_did = ?`,
+        )
+        .run(normalized, status, token, verifiedAt, options.verified ? now : null, now, options.spaceDid);
+
+      return this.findSpaceByDid(options.spaceDid)!;
+    });
+  }
+
+  public clearSpaceCustomDomain(spaceDid: string, nowIso: string = new Date().toISOString()): SpaceRow | null {
+    this.db
+      .prepare(
+        `UPDATE spaces
+            SET custom_domain = NULL,
+                custom_domain_status = NULL,
+                custom_domain_verification_token = NULL,
+                custom_domain_verified_at = NULL,
+                custom_domain_last_checked_at = NULL,
+                custom_domain_last_error = NULL,
+                updated_at = ?
+          WHERE space_did = ?`,
+      )
+      .run(nowIso, spaceDid);
+    return this.findSpaceByDid(spaceDid);
   }
 
   // --- Handle Leases & Redirect Aliases (ENS-style Subdomain Registry) ---

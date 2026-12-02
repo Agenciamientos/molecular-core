@@ -139,6 +139,17 @@ export {
   SqliteKvDriver,
 } from './storage/sqlite-kv-driver.js';
 export {
+  buildCustomDomainDnsInstructions,
+  createNodeDnsResolver,
+  CUSTOM_DOMAIN_TXT_PREFIX,
+  CUSTOM_DOMAIN_TXT_VALUE_PREFIX,
+  type CustomDomainDnsResolver,
+  type CustomDomainVerificationResult,
+  generateCustomDomainVerificationToken,
+  normalizeAndValidateCustomDomain,
+  verifyCustomDomainDns,
+} from './storefront/custom-domain-verifier.js';
+export {
   escapeHtml,
   renderBlogIndexHtml,
   renderBlogPostHtml,

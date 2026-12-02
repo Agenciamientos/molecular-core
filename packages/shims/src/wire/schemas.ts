@@ -29,9 +29,21 @@ export const CustomDomainSchema = z
   .string()
   .trim()
   .toLowerCase()
+  .max(253, { message: 'Custom domain must be at most 253 characters.' })
   .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/, {
     message: 'Invalid custom domain format.',
   });
+
+export const CustomDomainStatusSchema = z.enum(['pending', 'verified', 'failed']);
+export type CustomDomainStatus = z.infer<typeof CustomDomainStatusSchema>;
+
+export const CustomDomainDnsInstructionsSchema = z.object({
+  domain: z.string().min(1),
+  cnameTarget: z.string().min(1),
+  txtRecordHost: z.string().min(1),
+  txtRecordValue: z.string().min(1),
+});
+export type CustomDomainDnsInstructions = z.infer<typeof CustomDomainDnsInstructionsSchema>;
 
 // --- Canonical Domain-Separated Signing Payloads ---
 
@@ -153,6 +165,11 @@ export const SpaceInfoSchema = z.object({
   nvmeCapBytes: z.number().int().positive().nullable().optional(),
   subdomain: z.string().nullable(),
   customDomain: z.string().nullable(),
+  customDomainStatus: CustomDomainStatusSchema.nullable().optional(),
+  customDomainVerifiedAt: z.string().datetime().nullable().optional(),
+  customDomainLastCheckedAt: z.string().datetime().nullable().optional(),
+  customDomainLastError: z.string().nullable().optional(),
+  customDomainDns: CustomDomainDnsInstructionsSchema.nullable().optional(),
   nvmeUsedBytes: z.number().int().nonnegative(),
   s3UsedBytes: z.number().int().nonnegative(),
   status: z.enum(['active', 'takedown']),
@@ -169,6 +186,18 @@ export const SpaceListResponseSchema = z.object({
 export const ClaimHandleRequestSchema = z.object({
   handle: SubdomainSchema,
 });
+
+export const SetCustomDomainRequestSchema = z.object({
+  domain: CustomDomainSchema,
+});
+
+export const CustomDomainResponseSchema = z.object({
+  space: SpaceInfoSchema,
+  dns: CustomDomainDnsInstructionsSchema.nullable(),
+  verified: z.boolean(),
+  error: z.string().nullable().optional(),
+});
+export type CustomDomainResponse = z.infer<typeof CustomDomainResponseSchema>;
 
 export const RedeemVoucherRequestSchema = z.object({
   code: z.string().trim().min(6).max(64),

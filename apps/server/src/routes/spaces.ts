@@ -6,6 +6,7 @@ import {
   PutRootManifestRequestSchema,
   RedeemVoucherRequestSchema,
   RegisterSpaceRequestSchema,
+  SetCustomDomainRequestSchema,
   SubdomainSchema,
 } from '@molecular/shims';
 import type { FastifyInstance } from 'fastify';
@@ -17,6 +18,13 @@ import { withTransaction } from '../db/sqlite.js';
 import { hashVoucherCode } from '../db/vouchers.js';
 import { type HandleRegistrySigner, RESERVED_SUBDOMAINS } from '../handles/registry-signer.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
+import {
+  buildCustomDomainDnsInstructions,
+  type CustomDomainDnsResolver,
+  generateCustomDomainVerificationToken,
+  normalizeAndValidateCustomDomain,
+  verifyCustomDomainDns,
+} from '../storefront/custom-domain-verifier.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
 
 const LOWERCASE_LETTERS = 'abcdefghijklmnopqrstuvwxyz';
@@ -56,12 +64,21 @@ function serializeSpace(
   row: SpaceRow,
   controlDb: ControlPlaneDb,
   handleRegistrySigner: HandleRegistrySigner,
+  cnameTarget: string,
   nowIso: string,
 ) {
   const reservedLease = controlDb.findReservedVanityLeaseForSpace(row.space_did, nowIso);
   const activeLease = row.subdomain
     ? controlDb.findActiveHandleLease(row.subdomain, nowIso)
     : null;
+  const customDomainDns =
+    row.custom_domain && row.custom_domain_verification_token
+      ? buildCustomDomainDnsInstructions(
+          row.custom_domain,
+          row.custom_domain_verification_token,
+          cnameTarget,
+        )
+      : null;
 
   return {
     spaceDid: row.space_did,
@@ -70,6 +87,11 @@ function serializeSpace(
     nvmeCapBytes: row.nvme_cap_bytes !== null && row.nvme_cap_bytes !== undefined ? Number(row.nvme_cap_bytes) : null,
     subdomain: row.subdomain,
     customDomain: row.custom_domain,
+    customDomainStatus: row.custom_domain_status ?? null,
+    customDomainVerifiedAt: row.custom_domain_verified_at ?? null,
+    customDomainLastCheckedAt: row.custom_domain_last_checked_at ?? null,
+    customDomainLastError: row.custom_domain_last_error ?? null,
+    customDomainDns,
     nvmeUsedBytes: row.nvme_used_bytes,
     s3UsedBytes: row.s3_used_bytes,
     status: row.status,
@@ -93,11 +115,15 @@ export function registerSpaceRoutes(
     authService: AuthService;
     spaceStoreManager: SpaceStoreManager;
     handleRegistrySigner: HandleRegistrySigner;
+    dnsResolver?: CustomDomainDnsResolver;
     now?: () => number;
   },
 ): void {
-  const { config, controlDb, authService, spaceStoreManager, handleRegistrySigner } = deps;
+  const { config, controlDb, authService, spaceStoreManager, handleRegistrySigner, dnsResolver } =
+    deps;
   const nowMs = deps.now ?? (() => Date.now());
+  const toSpaceResponse = (row: SpaceRow, nowIso: string) =>
+    serializeSpace(row, controlDb, handleRegistrySigner, config.cnameTarget, nowIso);
 
   app.get('/api/v1/account/quota', async (req, reply) => {
     if (!assertCoreHost(req, reply, config, controlDb)) return;
@@ -238,7 +264,7 @@ export function registerSpaceRoutes(
     const nowIso = new Date(nowMs()).toISOString();
     const spaces = controlDb
       .listSpacesByAccount(auth.account.id)
-      .map((row) => serializeSpace(row, controlDb, handleRegistrySigner, nowIso));
+      .map((row) => toSpaceResponse(row, nowIso));
     return reply.code(200).send({ spaces });
   });
 
@@ -290,9 +316,7 @@ export function registerSpaceRoutes(
           message: 'Space is already registered to another account.',
         });
       }
-      return reply
-        .code(200)
-        .send(serializeSpace(existingSpace, controlDb, handleRegistrySigner, nowIso));
+      return reply.code(200).send(toSpaceResponse(existingSpace, nowIso));
     }
 
     const accountSpaces = controlDb
@@ -425,9 +449,7 @@ export function registerSpaceRoutes(
         return space;
       });
 
-      return reply
-        .code(201)
-        .send(serializeSpace(created, controlDb, handleRegistrySigner, nowIso));
+      return reply.code(201).send(toSpaceResponse(created, nowIso));
     } catch (err) {
       const coded = err as Error & { code?: string; reservedUntil?: string | null };
       if (coded.code === 'HANDLE_RESERVED') {
@@ -519,9 +541,7 @@ export function registerSpaceRoutes(
           }
           return controlDb.findSpaceByDid(spaceDid)!;
         });
-        return reply
-          .code(200)
-          .send(serializeSpace(updated, controlDb, handleRegistrySigner, nowIso));
+        return reply.code(200).send(toSpaceResponse(updated, nowIso));
       }
 
       try {
@@ -532,9 +552,7 @@ export function registerSpaceRoutes(
           newHandle: targetHandle,
           nowIso,
         });
-        return reply
-          .code(200)
-          .send(serializeSpace(result.space, controlDb, handleRegistrySigner, nowIso));
+        return reply.code(200).send(toSpaceResponse(result.space, nowIso));
       } catch (err) {
         const coded = err as Error & { code?: string; reservedUntil?: string | null };
         if (coded.code === 'HANDLE_RESERVED') {
@@ -656,6 +674,183 @@ export function registerSpaceRoutes(
 
       const result = await spaceStoreManager.compactSpace(spaceDid, auth.account.id);
       return reply.code(200).send(result);
+    },
+  );
+
+  app.post<{ Params: { spaceDid: string } }>(
+    '/api/v1/spaces/:spaceDid/custom-domain',
+    {
+      config: {
+        rateLimit: {
+          max: 15,
+          timeWindow: '15 minutes',
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      if (auth.account.plan_tier !== 'pro') {
+        return reply.code(403).send({
+          code: 'PRO_PLAN_REQUIRED',
+          message: 'Custom domains require the Pro plan.',
+        });
+      }
+
+      const parsed = SetCustomDomainRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+
+      const validated = normalizeAndValidateCustomDomain(parsed.data.domain, config);
+      if (!validated.ok) {
+        return reply.code(400).send({
+          code: 'INVALID_CUSTOM_DOMAIN',
+          message: validated.message,
+        });
+      }
+
+      const spaceDid = decodeURIComponent(req.params.spaceDid);
+      const space = controlDb.findSpaceByDid(spaceDid);
+      if (!space || space.account_id !== auth.account.id || space.status !== 'active') {
+        return reply.code(404).send({
+          code: 'SPACE_NOT_FOUND',
+          message: 'Space not found for this account.',
+        });
+      }
+      if ((space.kind ?? 'homestead') !== 'homestead') {
+        return reply.code(400).send({
+          code: 'INVALID_SPACE_KIND',
+          message: 'Custom domains can only be attached to primary storefront Spaces.',
+        });
+      }
+
+      const nowIso = new Date(nowMs()).toISOString();
+      const token = generateCustomDomainVerificationToken();
+
+      try {
+        const updated = controlDb.setSpaceCustomDomainPending({
+          spaceDid,
+          domain: validated.domain,
+          verificationToken: token,
+          nowIso,
+        });
+        const serialized = toSpaceResponse(updated, nowIso);
+        return reply.code(200).send({
+          space: serialized,
+          dns: serialized.customDomainDns,
+          verified: updated.custom_domain_status === 'verified',
+          error: updated.custom_domain_last_error ?? null,
+        });
+      } catch (err) {
+        const coded = err as Error & { code?: string };
+        if (coded.code === 'CUSTOM_DOMAIN_TAKEN') {
+          return reply.code(409).send({
+            code: 'CUSTOM_DOMAIN_TAKEN',
+            message: coded.message,
+          });
+        }
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { spaceDid: string } }>(
+    '/api/v1/spaces/:spaceDid/custom-domain/verify',
+    {
+      config: {
+        rateLimit: {
+          max: 10,
+          timeWindow: '15 minutes',
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      if (auth.account.plan_tier !== 'pro') {
+        return reply.code(403).send({
+          code: 'PRO_PLAN_REQUIRED',
+          message: 'Custom domains require the Pro plan.',
+        });
+      }
+
+      const spaceDid = decodeURIComponent(req.params.spaceDid);
+      const space = controlDb.findSpaceByDid(spaceDid);
+      if (!space || space.account_id !== auth.account.id || space.status !== 'active') {
+        return reply.code(404).send({
+          code: 'SPACE_NOT_FOUND',
+          message: 'Space not found for this account.',
+        });
+      }
+      if (!space.custom_domain) {
+        return reply.code(400).send({
+          code: 'CUSTOM_DOMAIN_NOT_CONFIGURED',
+          message: 'No custom domain is configured for this Space.',
+        });
+      }
+
+      const checkedAtIso = new Date(nowMs()).toISOString();
+      let token = space.custom_domain_verification_token;
+      if (!token) {
+        token = generateCustomDomainVerificationToken();
+        controlDb.setSpaceCustomDomainPending({
+          spaceDid,
+          domain: space.custom_domain,
+          verificationToken: token,
+          nowIso: checkedAtIso,
+        });
+      }
+
+      const check = await verifyCustomDomainDns(
+        space.custom_domain,
+        token,
+        config.cnameTarget,
+        dnsResolver,
+      );
+
+      const updated = controlDb.updateSpaceCustomDomainVerification({
+        spaceDid,
+        status: check.verified ? 'verified' : 'failed',
+        checkedAtIso,
+        verifiedAtIso: check.verified ? checkedAtIso : null,
+        lastError: check.verified ? null : (check.error ?? 'DNS verification failed.'),
+      });
+
+      const serialized = toSpaceResponse(updated!, checkedAtIso);
+      return reply.code(200).send({
+        space: serialized,
+        dns: serialized.customDomainDns,
+        verified: check.verified,
+        error: check.verified ? null : (check.error ?? 'DNS verification failed.'),
+      });
+    },
+  );
+
+  app.delete<{ Params: { spaceDid: string } }>(
+    '/api/v1/spaces/:spaceDid/custom-domain',
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      const spaceDid = decodeURIComponent(req.params.spaceDid);
+      const space = controlDb.findSpaceByDid(spaceDid);
+      if (!space || space.account_id !== auth.account.id || space.status !== 'active') {
+        return reply.code(404).send({
+          code: 'SPACE_NOT_FOUND',
+          message: 'Space not found for this account.',
+        });
+      }
+
+      const nowIso = new Date(nowMs()).toISOString();
+      const updated = controlDb.clearSpaceCustomDomain(spaceDid, nowIso);
+      return reply.code(200).send(toSpaceResponse(updated!, nowIso));
     },
   );
 }

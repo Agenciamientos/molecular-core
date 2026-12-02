@@ -34,6 +34,7 @@ import { registerSpaceRoutes } from './routes/spaces.js';
 import { registerStorefrontRoutes } from './routes/storefront.js';
 import { registerSyncWsRoute } from './routes/sync-ws.js';
 import { SpaceStoreManager } from './storage/space-store-manager.js';
+import type { CustomDomainDnsResolver } from './storefront/custom-domain-verifier.js';
 
 export interface CreateMolecularServerOptions {
   config?: Partial<ServerConfig>;
@@ -42,6 +43,8 @@ export interface CreateMolecularServerOptions {
   objectStorage?: ObjectStorageAdapter;
   backupStorage?: BackupStorageAdapter;
   botChallengeVerifier?: BotChallengeVerifier;
+  /** Optional DNS resolver override for deterministic custom domain verification tests. */
+  dnsResolver?: CustomDomainDnsResolver;
   logger?: boolean;
   /** Optional clock override for deterministic admin session expiration tests. */
   adminNow?: () => number;
@@ -189,6 +192,7 @@ export async function createMolecularServer(
     authService,
     spaceStoreManager,
     handleRegistrySigner,
+    dnsResolver: options.dnsResolver,
     now: options.now,
   });
   const syncWsController = registerSyncWsRoute(app, {
@@ -243,6 +247,7 @@ export async function createMolecularServer(
     handleRegistrySigner,
     syncWsController,
     backupService,
+    domainConfig: config,
   });
 
   const adminServer = config.admin

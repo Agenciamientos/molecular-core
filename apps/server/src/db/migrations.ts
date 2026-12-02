@@ -272,6 +272,22 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       ALTER TABLE spaces ADD COLUMN custom_template_id TEXT;
     `,
   },
+  {
+    version: 9,
+    name: '009_custom_domain_verification',
+    sql: `
+      ALTER TABLE spaces ADD COLUMN custom_domain_status TEXT CHECK (custom_domain_status IN ('pending', 'verified', 'failed'));
+      ALTER TABLE spaces ADD COLUMN custom_domain_verification_token TEXT;
+      ALTER TABLE spaces ADD COLUMN custom_domain_verified_at TEXT;
+      ALTER TABLE spaces ADD COLUMN custom_domain_last_checked_at TEXT;
+      ALTER TABLE spaces ADD COLUMN custom_domain_last_error TEXT;
+      UPDATE spaces
+         SET custom_domain_status = 'verified',
+             custom_domain_verified_at = updated_at
+       WHERE custom_domain IS NOT NULL
+         AND custom_domain_status IS NULL;
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {

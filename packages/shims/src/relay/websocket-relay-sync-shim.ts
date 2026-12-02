@@ -16,6 +16,8 @@ import { ed25519 } from '@noble/curves/ed25519';
 import type { ShimHttpClient } from '../http/client.js';
 import {
   buildWsCapAuthMessage,
+  type CustomDomainResponse,
+  CustomDomainResponseSchema,
   PruneResponseSchema,
   QuotaStatusSchema,
   type RedeemVoucherResponse,
@@ -151,6 +153,33 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
       {
         body: { handle },
       },
+    );
+  }
+
+  public async setCustomDomain(spaceDid: string, domain: string): Promise<CustomDomainResponse> {
+    return this.httpClient.requestJson(
+      'POST',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}/custom-domain`,
+      CustomDomainResponseSchema,
+      {
+        body: { domain },
+      },
+    );
+  }
+
+  public async verifyCustomDomain(spaceDid: string): Promise<CustomDomainResponse> {
+    return this.httpClient.requestJson(
+      'POST',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}/custom-domain/verify`,
+      CustomDomainResponseSchema,
+    );
+  }
+
+  public async removeCustomDomain(spaceDid: string): Promise<SpaceInfo> {
+    return this.httpClient.requestJson(
+      'DELETE',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}/custom-domain`,
+      SpaceInfoSchema,
     );
   }
 

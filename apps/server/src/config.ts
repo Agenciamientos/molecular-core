@@ -77,6 +77,8 @@ export interface ServerConfig {
   port: number;
   coreDomain: string;
   storefrontDomain: string;
+  /** Canonical CNAME target instructed to Pro users for custom domain verification (defaults to storefrontDomain). */
+  cnameTarget: string;
   publicBaseUrl: string;
   /** Optional Vault PWA base URL (defaults to http://localhost:5173 in dev mode, or publicBaseUrl). */
   appBaseUrl?: string;
@@ -183,6 +185,10 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
   const dataDir = overrides.dataDir ?? path.resolve(process.cwd(), 'data');
   const coreDomain = (overrides.coreDomain ?? 'app.localhost').toLowerCase();
   const storefrontDomain = (overrides.storefrontDomain ?? 'sites.localhost').toLowerCase();
+  const cnameTarget = (overrides.cnameTarget ?? storefrontDomain)
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, '');
   const port = overrides.port ?? 3000;
   const host = overrides.host ?? '127.0.0.1';
 
@@ -208,6 +214,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     port,
     coreDomain,
     storefrontDomain,
+    cnameTarget,
     publicBaseUrl: overrides.publicBaseUrl ?? `http://${coreDomain}:${port}`,
     cdnBaseUrl: overrides.cdnBaseUrl ?? `https://cdn.${storefrontDomain}`,
     dataDir,
@@ -438,6 +445,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     port,
     coreDomain: env.MOLECULAR_CORE_DOMAIN ?? 'app.localhost',
     storefrontDomain: env.MOLECULAR_STOREFRONT_DOMAIN ?? 'sites.localhost',
+    cnameTarget: env.MOLECULAR_CNAME_TARGET?.trim() || undefined,
     publicBaseUrl,
     appBaseUrl,
     cdnBaseUrl,
