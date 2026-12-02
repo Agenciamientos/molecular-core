@@ -50,6 +50,7 @@ export interface SpaceRow {
   nvme_cap_bytes: number | null;
   subdomain: string | null;
   custom_domain: string | null;
+  custom_template_id: string | null;
   nvme_used_bytes: number;
   s3_used_bytes: number;
   status: 'active' | 'takedown';
@@ -427,6 +428,24 @@ export class ControlPlaneDb {
       .prepare('SELECT * FROM spaces WHERE custom_domain = ?')
       .get(domain.toLowerCase()) as SpaceRow | undefined;
     return row ?? null;
+  }
+
+  public setSpaceCustomTemplate(spaceDid: string, templateId: string | null): SpaceRow {
+    const existing = this.findSpaceByDid(spaceDid);
+    if (!existing) {
+      throw new Error(`Space ${spaceDid} not found.`);
+    }
+    const normalized = templateId === null ? null : templateId.trim().toLowerCase();
+    if (normalized !== null && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(normalized)) {
+      throw new Error(
+        'Invalid custom_template_id. Use 1-64 lowercase letters, digits, hyphens, or underscores.',
+      );
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE spaces SET custom_template_id = ?, updated_at = ? WHERE space_did = ?')
+      .run(normalized, now, spaceDid);
+    return this.findSpaceByDid(spaceDid)!;
   }
 
   public listSpacesByAccount(accountId: string): SpaceRow[] {

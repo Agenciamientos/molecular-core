@@ -61,6 +61,17 @@ export interface BackupConfig {
   s3?: S3Config;
 }
 
+export interface ThemeSidecarConfig {
+  /** Base loopback URL of the isolated theme renderer service (e.g. "http://127.0.0.1:4100"). */
+  baseUrl: string;
+  /** Optional shared secret sent in `X-Molecular-Sidecar-Token` on loopback requests. */
+  authToken?: string;
+  /** Hard per-request render timeout in milliseconds before falling back to built-in SSR (default 1500). */
+  timeoutMs: number;
+  /** Maximum HTML response size in bytes accepted from the sidecar (default 1 MB). */
+  maxResponseBytes: number;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -105,6 +116,8 @@ export interface ServerConfig {
   admin?: AdminConfig;
   /** Optional encrypted cold-snapshot backup configuration (enabled when MOLECULAR_BACKUP_KEY is set). */
   backup?: BackupConfig;
+  /** Optional loopback custom client theme sidecar renderer (ADR-006 Pattern A). */
+  themeSidecar?: ThemeSidecarConfig;
 }
 
 export const DEFAULT_FREE_NVME_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -114,6 +127,8 @@ export const DEFAULT_ADMIN_SESSION_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 export const MIN_ADMIN_TOKEN_LENGTH = 16;
 export const DEFAULT_BACKUP_RETENTION_COUNT = 14;
 export const DEFAULT_HANDLE_RESERVATION_DAYS = 30;
+export const DEFAULT_THEME_SIDECAR_TIMEOUT_MS = 1500;
+export const DEFAULT_THEME_SIDECAR_MAX_BYTES = 1024 * 1024; // 1 MB
 
 export const PLAN_TIER_PRESETS: Record<
   PlanTier,
@@ -220,6 +235,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     },
     admin,
     backup: overrides.backup,
+    themeSidecar: overrides.themeSidecar,
   };
 }
 
@@ -385,6 +401,38 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
         .filter((s) => s.length > 0)
     : undefined;
 
+  const sidecarUrlRaw = env.MOLECULAR_THEME_SIDECAR_URL?.trim();
+  let themeSidecar: ThemeSidecarConfig | undefined;
+  if (sidecarUrlRaw) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(sidecarUrlRaw);
+    } catch {
+      throw new Error(`Invalid MOLECULAR_THEME_SIDECAR_URL: ${sidecarUrlRaw}`);
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error('MOLECULAR_THEME_SIDECAR_URL must use http:// or https://.');
+    }
+    const parsedTimeout = env.MOLECULAR_THEME_SIDECAR_TIMEOUT_MS
+      ? Number.parseInt(env.MOLECULAR_THEME_SIDECAR_TIMEOUT_MS, 10)
+      : DEFAULT_THEME_SIDECAR_TIMEOUT_MS;
+    const parsedMaxBytes = env.MOLECULAR_THEME_SIDECAR_MAX_BYTES
+      ? Number.parseInt(env.MOLECULAR_THEME_SIDECAR_MAX_BYTES, 10)
+      : DEFAULT_THEME_SIDECAR_MAX_BYTES;
+    themeSidecar = {
+      baseUrl: parsedUrl.toString().replace(/\/+$/, ''),
+      authToken: env.MOLECULAR_THEME_SIDECAR_TOKEN?.trim() || undefined,
+      timeoutMs:
+        Number.isFinite(parsedTimeout) && parsedTimeout >= 100
+          ? parsedTimeout
+          : DEFAULT_THEME_SIDECAR_TIMEOUT_MS,
+      maxResponseBytes:
+        Number.isFinite(parsedMaxBytes) && parsedMaxBytes >= 4096
+          ? parsedMaxBytes
+          : DEFAULT_THEME_SIDECAR_MAX_BYTES,
+    };
+  }
+
   return createServerConfig({
     host: env.HOST ?? '0.0.0.0',
     port,
@@ -415,5 +463,6 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     },
     admin,
     backup,
+    themeSidecar,
   });
 }

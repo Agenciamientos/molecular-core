@@ -265,6 +265,13 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_device_pairing_handoffs_expires_at ON device_pairing_handoffs(expires_at);
     `,
   },
+  {
+    version: 8,
+    name: '008_space_custom_template',
+    sql: `
+      ALTER TABLE spaces ADD COLUMN custom_template_id TEXT;
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {
