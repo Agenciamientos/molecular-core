@@ -188,5 +188,38 @@ describe('@molecular/app-feed — Generic Group Chat & Public Message Feed', () 
         images: [{ url: 'https://cdn.example/leaked.webp' }],
       }),
     ).rejects.toThrow(/private encrypted feed/i);
+
+    // Editing preserves id, createdAt, authorDid and records updatedAt
+    const edited = await publicFeed.updatePost(
+      article.id,
+      {
+        title: 'Winter Studio Hours',
+        text: 'Updated schedule: **Tues–Sat**.',
+        tags: ['hours', 'winter'],
+        images: [
+          { url: 'https://cdn.example/photo-2.webp', alt: 'New cover' },
+          { url: 'https://cdn.example/photo.webp', alt: 'Studio interior' },
+        ],
+      },
+      1_700_000_050_000,
+    );
+    expect(edited.id).toBe(article.id);
+    expect(edited.createdAt).toBe(article.createdAt);
+    expect(edited.authorDid).toBe(article.authorDid);
+    expect(edited.title).toBe('Winter Studio Hours');
+    expect(edited.text).toBe('Updated schedule: **Tues–Sat**.');
+    expect(edited.tags).toEqual(['hours', 'winter']);
+    expect(edited.images.map((i) => i.url)).toEqual([
+      'https://cdn.example/photo-2.webp',
+      'https://cdn.example/photo.webp',
+    ]);
+    expect(edited.updatedAt).toBe(new Date(1_700_000_050_000).toISOString());
+
+    const reloaded = await publicFeed.getPost(article.id);
+    expect(reloaded).toEqual(edited);
+
+    await expect(
+      publicFeed.updatePost('nonexistent-id', { text: 'Nope' }),
+    ).rejects.toThrow(/not found/i);
   });
 });

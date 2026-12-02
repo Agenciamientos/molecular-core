@@ -42,6 +42,7 @@ export const FeedPostRecordSchema = z.object({
   tags: z.array(z.string()).default([]),
   images: z.array(FeedPostImageSchema).max(4).default([]),
   createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime().optional(),
 });
 export type FeedPostRecord = z.infer<typeof FeedPostRecordSchema>;
 
@@ -108,6 +109,49 @@ export class FeedApp {
 
     await this.space.putAppJson(this.appId, record.id, record, this.mode);
     return record;
+  }
+
+  public async updatePost(
+    id: string,
+    input: FeedPostInput,
+    nowMs: number = Date.now(),
+  ): Promise<FeedPostRecord> {
+    const existing = await this.getPost(id);
+    if (!existing) {
+      throw new Error(`Feed post "${id}" not found.`);
+    }
+
+    const validated = FeedPostInputSchema.parse(input);
+    if (this.mode === 'private' && validated.images && validated.images.length > 0) {
+      throw new Error(
+        'Public CDN images cannot be attached to private encrypted feed channels.',
+      );
+    }
+
+    const updated: FeedPostRecord = FeedPostRecordSchema.parse({
+      id: existing.id,
+      authorDid: existing.authorDid,
+      ...(validated.authorLabel
+        ? { authorLabel: validated.authorLabel }
+        : existing.authorLabel
+          ? { authorLabel: existing.authorLabel }
+          : {}),
+      ...(validated.author
+        ? { author: validated.author }
+        : existing.author
+          ? { author: existing.author }
+          : {}),
+      ...(validated.title ? { title: validated.title } : {}),
+      text: validated.text,
+      ...(existing.replyToId ? { replyToId: existing.replyToId } : {}),
+      tags: validated.tags ?? [],
+      images: validated.images ?? [],
+      createdAt: existing.createdAt,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+
+    await this.space.putAppJson(this.appId, updated.id, updated, this.mode);
+    return updated;
   }
 
   public async getPost(id: string): Promise<FeedPostRecord | null> {
