@@ -255,6 +255,20 @@ describe('WebRtcP2pTransport (Stage 6.5)', () => {
 
     expect(peerA.getStatus()).toEqual({ state: 'connected', connectedPeerCount: 1 });
     expect(peerB.getStatus()).toEqual({ state: 'connected', connectedPeerCount: 1 });
+    expect(peerA.getConnectedPeerIds()).toEqual(['peer-b']);
+    expect(peerB.getConnectedPeerIds()).toEqual(['peer-a']);
+
+    // Direct peer-addressed binary messaging (64 KB chunk across 4 KB frames)
+    const receivedDirectB: Array<{ bytes: Uint8Array; peerId: string }> = [];
+    peerB.onDirectMessage('files.chunk-res', (bytes, peerId) => {
+      receivedDirectB.push({ bytes, peerId });
+    });
+    const chunk64k = new Uint8Array(65_536);
+    for (let i = 0; i < chunk64k.length; i += 1) {
+      chunk64k[i] = (i * 17 + 3) & 0xff;
+    }
+    expect(peerA.sendToPeer('peer-b', 'files.chunk-res', chunk64k)).toBe(true);
+    expect(peerA.sendToPeer('unknown-peer', 'files.chunk-res', chunk64k)).toBe(false);
 
     // Large binary payload spanning multiple 4 KB chunks (25 KB)
     const largePayload = new Uint8Array(25_000);
@@ -274,6 +288,9 @@ describe('WebRtcP2pTransport (Stage 6.5)', () => {
     expect(receivedFramesA).toHaveLength(1);
     expect(bytesToUtf8(receivedFramesA[0]!)).toBe('hello-from-b');
     expect(receivedTypingB).toEqual(['{"typing":true}']);
+    expect(receivedDirectB).toHaveLength(1);
+    expect(receivedDirectB[0]!.peerId).toBe('peer-a');
+    expect(receivedDirectB[0]!.bytes).toEqual(chunk64k);
 
     // Closing peerA sends 'bye' and transitions peerB back to idle
     await peerA.close();

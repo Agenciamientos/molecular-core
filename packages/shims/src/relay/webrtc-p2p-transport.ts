@@ -29,6 +29,7 @@ export interface RtcIceCandidateInitLike {
 export interface RtcDataChannelLike {
   readonly label: string;
   readonly readyState: 'connecting' | 'open' | 'closing' | 'closed';
+  readonly bufferedAmount?: number;
   binaryType: string;
   onopen: (() => void) | null;
   onclose: (() => void) | null;
@@ -92,6 +93,7 @@ const PACKET_VERSION = 1;
 const PACKET_HEADER_BYTES = 13;
 const PACKET_KIND_SYNC = 1;
 const PACKET_KIND_EPHEMERAL = 2;
+const PACKET_KIND_DIRECT_BINARY = 3;
 const DEFAULT_MAX_CHUNK_BYTES = 16_000;
 const MAX_CHUNKS_PER_MESSAGE = 256;
 const REASSEMBLY_TTL_MS = 30_000;
@@ -239,6 +241,10 @@ export class WebRtcP2pTransport implements SyncTransport {
     string,
     Set<(bytes: Uint8Array, peerId: string) => void>
   >();
+  private readonly directListeners = new Map<
+    string,
+    Set<(bytes: Uint8Array, peerId: string) => void>
+  >();
   private readonly statusListeners = new Set<(status: WebRtcP2pStatus) => void>();
   private readonly errorListeners = new Set<(error: Error) => void>();
 
@@ -264,6 +270,24 @@ export class WebRtcP2pTransport implements SyncTransport {
 
   public getStatus(): WebRtcP2pStatus {
     return this.status;
+  }
+
+  public getConnectedPeerIds(): string[] {
+    const ids: string[] = [];
+    for (const [remotePeerId, entry] of this.peers.entries()) {
+      if (entry.dc && entry.dc.readyState === 'open') {
+        ids.push(remotePeerId);
+      }
+    }
+    return ids;
+  }
+
+  public getPeerBufferedAmount(remotePeerId: string): number {
+    const entry = this.peers.get(remotePeerId);
+    if (!entry?.dc || entry.dc.readyState !== 'open') {
+      return 0;
+    }
+    return typeof entry.dc.bufferedAmount === 'number' ? entry.dc.bufferedAmount : 0;
   }
 
   public onStatusChange(listener: (status: WebRtcP2pStatus) => void): () => void {
@@ -341,6 +365,63 @@ export class WebRtcP2pTransport implements SyncTransport {
     };
   }
 
+  /**
+   * Sends a binary topic payload directly to a single connected WebRTC peer
+   * without base64 overhead (used for P2P file chunking and direct RPCs).
+   * Returns true if queued onto the peer's open DataChannel.
+   */
+  public sendToPeer(remotePeerId: string, topic: string, bytes: Uint8Array): boolean {
+    if (this.closed) {
+      return false;
+    }
+    const entry = this.peers.get(remotePeerId);
+    if (!entry?.dc || entry.dc.readyState !== 'open') {
+      return false;
+    }
+    const topicBytes = utf8ToBytes(topic);
+    if (topicBytes.byteLength === 0 || topicBytes.byteLength > 0xffff) {
+      return false;
+    }
+    const payload = new Uint8Array(2 + topicBytes.byteLength + bytes.byteLength);
+    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    view.setUint16(0, topicBytes.byteLength, false);
+    payload.set(topicBytes, 2);
+    payload.set(bytes, 2 + topicBytes.byteLength);
+
+    const messageId = this.nextMessageId;
+    this.nextMessageId = (this.nextMessageId + 1) >>> 0;
+    const chunks = encodeChunks(PACKET_KIND_DIRECT_BINARY, messageId, payload, this.maxChunkBytes);
+    try {
+      for (const chunk of chunks) {
+        entry.dc.send(chunk);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public onDirectMessage(
+    topic: string,
+    listener: (bytes: Uint8Array, peerId: string) => void,
+  ): () => void {
+    let set = this.directListeners.get(topic);
+    if (!set) {
+      set = new Set();
+      this.directListeners.set(topic, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.directListeners.get(topic);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.directListeners.delete(topic);
+        }
+      }
+    };
+  }
+
   public onError(listener: (error: Error) => void): () => void {
     this.errorListeners.add(listener);
     return () => {
@@ -364,6 +445,7 @@ export class WebRtcP2pTransport implements SyncTransport {
     }
     this.frameListeners.clear();
     this.ephemeralListeners.clear();
+    this.directListeners.clear();
     this.errorListeners.clear();
     this.updateStatus();
     this.statusListeners.clear();
@@ -595,6 +677,26 @@ export class WebRtcP2pTransport implements SyncTransport {
         }
       } catch {
         // Ignore malformed ephemeral packet
+      }
+      return;
+    }
+
+    if (kind === PACKET_KIND_DIRECT_BINARY) {
+      if (assembled.byteLength < 2) {
+        return;
+      }
+      const dv = new DataView(assembled.buffer, assembled.byteOffset, assembled.byteLength);
+      const topicLen = dv.getUint16(0, false);
+      if (topicLen === 0 || 2 + topicLen > assembled.byteLength) {
+        return;
+      }
+      const topic = bytesToUtf8(assembled.subarray(2, 2 + topicLen));
+      const payload = assembled.subarray(2 + topicLen);
+      const listeners = this.directListeners.get(topic);
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          listener(payload.slice(), entry.remotePeerId);
+        }
       }
     }
   }
