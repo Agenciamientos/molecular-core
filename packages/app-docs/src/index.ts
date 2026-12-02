@@ -1,0 +1,37 @@
+export {
+  type DocQuerySpec,
+  type DocQueryView,
+  type DocQueryWhereClause,
+  evaluateDocQuery,
+  type MarkdownOrQuerySegment,
+  parseDocQueryBlock,
+  splitMarkdownWithQueryBlocks,
+} from './doc-queries.js';
+export {
+  DocCrdtSession,
+  type DocCrdtSessionOptions,
+  type DocEditorPresence,
+  DOCS_YJS_EPHEMERAL_TOPIC,
+} from './doc-crdt-session.js';
+export {
+  applyMinimalTextDiff,
+  DEFAULT_DOCS_APP_ID,
+  DOC_RECORD_SCHEMA_URI,
+  type DocCreateInput,
+  DocCreateInputSchema,
+  type DocRecord,
+  DocRecordSchema,
+  DocsApp,
+  type DocsAppOptions,
+  type DocUpdateInput,
+  DocUpdateInputSchema,
+  encodeInitialYjsBody,
+  extractWikiLinks,
+  findBacklinks,
+  isReadmeDocTitle,
+  type ListDocsOptions,
+  mergeYjsStates,
+  normalizeDocFields,
+  normalizeDocFolderPath,
+  normalizeDocTags,
+} from './docs-app.js';

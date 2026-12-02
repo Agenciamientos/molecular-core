@@ -1,0 +1,28 @@
+{
+  "name": "@molecular/app-docs",
+  "version": "0.1.0",
+  "description": "Collaborative Yjs-backed Space Docs & Wiki for Molecular Spaces (encrypted Willow snapshots, WikiLinks, backlinks, tags, and custom fields).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@molecular/core": "*",
+    "@molecular/protocol": "*",
+    "yjs": "^13.6.24",
+    "zod": "^3.24.2"
+  }
+}
