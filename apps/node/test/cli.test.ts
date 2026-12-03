@@ -1,0 +1,147 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+import { computeSha256Hex } from '@molecular/app-files';
+import {
+  generateEd25519KeyPair,
+  generateEpochKey,
+  generateX25519KeyPair,
+  randomBytes,
+  toBase64Url,
+} from '@molecular/protocol';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { runNodeCli } from '../src/cli.js';
+import { FsFileStorage } from '../src/fs-file-storage.js';
+import { buildKeystoreFromPairing, saveNodeKeystore } from '../src/keystore.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'molecular-node-cli-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function seedPairedDir(dataDir: string): Promise<{ spaceDid: string; deviceDid: string }> {
+  const deviceSign = generateEd25519KeyPair();
+  const deviceX25519 = generateX25519KeyPair();
+  const spaceKey = generateEd25519KeyPair();
+  const stewardKey = generateEd25519KeyPair();
+  const stewardX25519 = generateX25519KeyPair();
+  const billingKey = generateEd25519KeyPair();
+  const dropboxKey = generateX25519KeyPair();
+
+  const ks = buildKeystoreFromPairing({
+    serverUrl: 'https://app.molpub.online',
+    appBaseUrl: 'https://app.molpub.online',
+    deviceLabel: 'Office Linux Box',
+    deviceSign,
+    deviceX25519,
+    bundle: {
+      mode: 'sovereign-local',
+      spaceDid: spaceKey.did,
+      stewardDid: stewardKey.did,
+      stewardX25519PubKey: toBase64Url(stewardX25519.publicKey),
+      subdomain: 'office',
+      billingAuthPrivateKey: toBase64Url(billingKey.privateKey),
+      rootManifestEncryptionKey: toBase64Url(randomBytes(32)),
+      dropboxPrivateKey: toBase64Url(dropboxKey.privateKey),
+      historicalEpochKeys: { '1': toBase64Url(generateEpochKey()) },
+    },
+  });
+  await saveNodeKeystore(dataDir, ks);
+  return { spaceDid: spaceKey.did, deviceDid: deviceSign.did };
+}
+
+describe('molecular-node CLI', () => {
+  it('prints help text with --help', async () => {
+    const out: string[] = [];
+    const code = await runNodeCli(['--help'], { stdout: (l) => out.push(l) });
+    expect(code).toBe(0);
+    expect(out.join('\n')).toContain('molecular-node — Companion Linux CLI');
+  });
+
+  it('reports unpaired status cleanly in JSON mode', async () => {
+    const dir = await makeTempDir();
+    const out: string[] = [];
+    const code = await runNodeCli(['status', '--data-dir', dir, '--json'], {
+      stdout: (l) => out.push(l),
+    });
+    expect(code).toBe(0);
+    const parsed = JSON.parse(out.join('\n')) as { paired: boolean };
+    expect(parsed.paired).toBe(false);
+  });
+
+  it('reports paired status, spaces list, and files list accurately', async () => {
+    const dir = await makeTempDir();
+    const { spaceDid, deviceDid } = await seedPairedDir(dir);
+
+    const storage = new FsFileStorage(path.join(dir, 'blobs'));
+    const bytes = new Uint8Array(2048).fill(5);
+    const sha256 = await computeSha256Hex(bytes);
+    await storage.putFile(spaceDid, sha256, bytes);
+
+    // status --json
+    const statusOut: string[] = [];
+    expect(
+      await runNodeCli(['status', '--data-dir', dir, '--json'], {
+        stdout: (l) => statusOut.push(l),
+      }),
+    ).toBe(0);
+    const statusJson = JSON.parse(statusOut.join('\n')) as {
+      paired: boolean;
+      deviceDid: string;
+      spaceDid: string;
+      usedBlobBytes: number;
+      localBlobCount: number;
+    };
+    expect(statusJson.paired).toBe(true);
+    expect(statusJson.deviceDid).toBe(deviceDid);
+    expect(statusJson.spaceDid).toBe(spaceDid);
+    expect(statusJson.usedBlobBytes).toBe(2048);
+    expect(statusJson.localBlobCount).toBe(1);
+
+    // spaces list --json
+    const spacesOut: string[] = [];
+    expect(
+      await runNodeCli(['spaces', 'list', '--data-dir', dir, '--json'], {
+        stdout: (l) => spacesOut.push(l),
+      }),
+    ).toBe(0);
+    const spacesJson = JSON.parse(spacesOut.join('\n')) as {
+      spaces: Array<{ spaceDid: string; usedBlobBytes: number }>;
+    };
+    expect(spacesJson.spaces).toHaveLength(1);
+    expect(spacesJson.spaces[0]!.spaceDid).toBe(spaceDid);
+
+    // files list --json
+    const filesOut: string[] = [];
+    expect(
+      await runNodeCli(['files', 'list', '--data-dir', dir, '--json'], {
+        stdout: (l) => filesOut.push(l),
+      }),
+    ).toBe(0);
+    const filesJson = JSON.parse(filesOut.join('\n')) as {
+      blobs: Array<{ sha256: string; sizeBytes: number }>;
+    };
+    expect(filesJson.blobs).toEqual([{ sha256, sizeBytes: 2048 }]);
+  });
+
+  it('returns exit code 1 when pair is missing --url', async () => {
+    const err: string[] = [];
+    const code = await runNodeCli(['pair'], {
+      env: {},
+      stderr: (l) => err.push(l),
+    });
+    expect(code).toBe(1);
+    expect(err.join('\n')).toContain('--url');
+  });
+});

@@ -1,0 +1,501 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import type { DocsApp } from '@molecular/app-docs';
+import type { FilesApp, LocalFileStorage, P2pFileTransport } from '@molecular/app-files';
+import type { SpaceClient } from '@molecular/core';
+import {
+  type Ed25519KeyPair,
+  type EphemeralChannel,
+  type SyncTransport,
+  toBase64Url,
+} from '@molecular/protocol';
+import {
+  AuthChallengeResponseSchema,
+  AuthVerifyResponseSchema,
+  buildAuthChallengeMessage,
+  type RtcIceServerConfig,
+  type RtcPeerConnectionFactory,
+  ShimHttpClient,
+  type WebSocketFactory,
+  WebSocketRelaySyncShim,
+} from '@molecular/shims';
+
+import {
+  createDefaultGroupNodeConfig,
+  loadNodeConfig,
+  type NodeConfig,
+  saveNodeConfig,
+} from './config.js';
+import type { DocsSyncEngine } from './docs-sync.js';
+import type { FolderSyncEngine } from './folder-sync.js';
+import { FsFileStorage } from './fs-file-storage.js';
+import {
+  type JoinedGroupCredential,
+  loadJoinedGroups,
+  resolveGroupActorKeys,
+} from './groups-store.js';
+import type { LoadedNodeIdentity } from './keystore.js';
+import type { FileLockManager } from './locks.js';
+import type { SnapshotManager } from './snapshots.js';
+import { type SpaceSessionStatus, SpaceSyncSession } from './space-session.js';
+
+export interface NodeDaemonLogger {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+const DEFAULT_LOGGER: NodeDaemonLogger = {
+  info: (msg) => console.log(`[molecular-node] ${msg}`),
+  warn: (msg) => console.warn(`[molecular-node] WARN: ${msg}`),
+  error: (msg) => console.error(`[molecular-node] ERROR: ${msg}`),
+};
+
+export interface GroupTransportOverride {
+  syncTransport: SyncTransport;
+  ephemeral?: EphemeralChannel;
+  p2pTransport?: P2pFileTransport;
+}
+
+export interface MolecularNodeDaemonOptions {
+  dataDir: string;
+  identity: LoadedNodeIdentity;
+  config?: NodeConfig;
+  joinedGroups?: JoinedGroupCredential[];
+  quotaBytes?: number;
+  enableWebRtc?: boolean;
+  iceServers?: RtcIceServerConfig[];
+  logger?: NodeDaemonLogger;
+  /** Optional dependency overrides for unit tests or custom runtimes. */
+  httpClient?: ShimHttpClient;
+  webSocketFactory?: WebSocketFactory;
+  rtcPeerConnectionFactory?: RtcPeerConnectionFactory;
+  fileStorage?: LocalFileStorage;
+  /** Optional custom transport/ephemeral injection for headless Habitat tests. */
+  syncTransportOverride?: SyncTransport;
+  ephemeralOverride?: EphemeralChannel;
+  p2pTransportOverride?: P2pFileTransport;
+  /** Optional per-group transport overrides for headless multi-space tests. */
+  groupTransportOverrides?: Record<string, GroupTransportOverride>;
+  /** Periodic sync interval in ms. Default: 30000 (0 disables timer). */
+  syncIntervalMs?: number;
+}
+
+export interface NodeDaemonStatus {
+  running: boolean;
+  deviceDid: string;
+  deviceLabel: string;
+  spaceDid: string;
+  serverUrl: string;
+  quotaBytes: number;
+  usedBlobBytes: number;
+  localBlobCount: number;
+  indexedFileCount: number;
+  connectedPeerCount: number;
+  webrtcEnabled: boolean;
+  snapshotCount: number;
+  activeLockCount: number;
+  groupCount: number;
+  spaces: SpaceSessionStatus[];
+}
+
+function signEd25519(message: Uint8Array, privateKey: Uint8Array): Uint8Array {
+  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+  const pkcs8Der = Buffer.concat([pkcs8Prefix, Buffer.from(privateKey)]);
+  const privKeyObj = crypto.createPrivateKey({ key: pkcs8Der, format: 'der', type: 'pkcs8' });
+  return new Uint8Array(crypto.sign(null, message, privKeyObj));
+}
+
+/**
+ * Authenticates the paired CLI node against the helper server using its
+ * unlinkable `billingAuthKey` via Ed25519 challenge-response.
+ */
+export async function authenticateNodeWithServer(
+  httpClient: ShimHttpClient,
+  billingAuthKey: Ed25519KeyPair,
+): Promise<{ token: string; accountId: string; expiresAt: string }> {
+  const challenge = await httpClient.requestJson(
+    'POST',
+    '/api/v1/auth/challenge',
+    AuthChallengeResponseSchema,
+    {
+      body: { authDid: billingAuthKey.did },
+      authenticated: false,
+    },
+  );
+
+  const message = buildAuthChallengeMessage(challenge.nonce, challenge.origin);
+  const signature = toBase64Url(signEd25519(message, billingAuthKey.privateKey));
+
+  const verified = await httpClient.requestJson(
+    'POST',
+    '/api/v1/auth/verify',
+    AuthVerifyResponseSchema,
+    {
+      body: {
+        authDid: billingAuthKey.did,
+        nonce: challenge.nonce,
+        signature,
+      },
+      authenticated: false,
+    },
+  );
+
+  httpClient.setToken(verified.token);
+  return {
+    token: verified.token,
+    accountId: verified.accountId,
+    expiresAt: verified.expiresAt,
+  };
+}
+
+/**
+ * Companion Linux CLI P2P Storage & Sync Node daemon (ADR-005).
+ *
+ * Orchestrates persistent Willow + WebRTC P2P sync sessions for the user's
+ * Habitat Space and all joined Group Spaces.
+ */
+export class MolecularNodeDaemon {
+  private readonly dataDir: string;
+  private readonly identity: LoadedNodeIdentity;
+  private readonly configOverride?: NodeConfig;
+  private readonly joinedGroupsOverride?: JoinedGroupCredential[];
+  private readonly quotaBytesOverride?: number;
+  private readonly enableWebRtc: boolean;
+  private readonly iceServers?: RtcIceServerConfig[];
+  private readonly logger: NodeDaemonLogger;
+  private readonly syncIntervalMs: number;
+
+  private readonly httpClient: ShimHttpClient;
+  private readonly webSocketFactory?: WebSocketFactory;
+  private readonly rtcPeerConnectionFactory?: RtcPeerConnectionFactory;
+  private readonly storage: LocalFileStorage;
+  private readonly syncTransportOverride?: SyncTransport;
+  private readonly ephemeralOverride?: EphemeralChannel;
+  private readonly p2pTransportOverride?: P2pFileTransport;
+  private readonly groupTransportOverrides?: Record<string, GroupTransportOverride>;
+
+  private db: DatabaseSync | null = null;
+  private readonly relays: WebSocketRelaySyncShim[] = [];
+  private readonly sessions = new Map<string, SpaceSyncSession>();
+  private habitatSession: SpaceSyncSession | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
+
+  constructor(options: MolecularNodeDaemonOptions) {
+    this.dataDir = path.resolve(options.dataDir);
+    this.identity = options.identity;
+    this.configOverride = options.config;
+    this.joinedGroupsOverride = options.joinedGroups;
+    this.quotaBytesOverride = options.quotaBytes;
+    this.enableWebRtc = options.enableWebRtc ?? true;
+    this.iceServers = options.iceServers;
+    this.logger = options.logger ?? DEFAULT_LOGGER;
+    this.syncIntervalMs = options.syncIntervalMs ?? 30_000;
+    this.httpClient =
+      options.httpClient ?? new ShimHttpClient({ baseUrl: options.identity.serverUrl });
+    this.webSocketFactory = options.webSocketFactory;
+    this.rtcPeerConnectionFactory = options.rtcPeerConnectionFactory;
+    this.storage = options.fileStorage ?? new FsFileStorage(path.join(this.dataDir, 'blobs'));
+    this.syncTransportOverride = options.syncTransportOverride;
+    this.ephemeralOverride = options.ephemeralOverride;
+    this.p2pTransportOverride = options.p2pTransportOverride;
+    this.groupTransportOverrides = options.groupTransportOverrides;
+  }
+
+  public get fileStorage(): LocalFileStorage {
+    return this.storage;
+  }
+
+  public get client(): SpaceClient | null {
+    return this.habitatSession?.client ?? null;
+  }
+
+  public get files(): FilesApp | null {
+    return this.habitatSession?.files ?? null;
+  }
+
+  public get locks(): FileLockManager | null {
+    return this.habitatSession?.locks ?? null;
+  }
+
+  public get snapshots(): SnapshotManager | null {
+    return this.habitatSession?.snapshots ?? null;
+  }
+
+  public get folderSync(): FolderSyncEngine | null {
+    return this.habitatSession?.folderSync ?? null;
+  }
+
+  public get docsSync(): DocsSyncEngine | null {
+    return this.habitatSession?.docsSync ?? null;
+  }
+
+  public getSession(spaceDid: string): SpaceSyncSession | null {
+    return this.sessions.get(spaceDid) ?? null;
+  }
+
+  public getSessions(): SpaceSyncSession[] {
+    return [...this.sessions.values()];
+  }
+
+  public async start(): Promise<void> {
+    if (this.running) {
+      return;
+    }
+
+    await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    let activeConfig = this.configOverride ?? (await loadNodeConfig(this.dataDir));
+    const joinedGroups = this.joinedGroupsOverride ?? (await loadJoinedGroups(this.dataDir));
+
+    // Ensure every joined Group Space has a default config entry
+    let configDirty = false;
+    for (const g of joinedGroups) {
+      if (!activeConfig.groups[g.spaceDid]) {
+        activeConfig.groups[g.spaceDid] = createDefaultGroupNodeConfig(
+          activeConfig.syncRootDir,
+          g.spaceDid,
+          g.label,
+        );
+        configDirty = true;
+      }
+    }
+    if (configDirty && !this.configOverride) {
+      await saveNodeConfig(this.dataDir, activeConfig);
+    }
+
+    const habitatQuotaBytes =
+      this.quotaBytesOverride ??
+      this.configOverride?.habitat.quotas.filesBytes ??
+      Math.min(this.identity.quotaBytes, activeConfig.habitat.quotas.filesBytes);
+
+    const dbPath = path.join(this.dataDir, 'willow.db');
+    const payloadsDir = path.join(this.dataDir, 'payloads');
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+
+    // 1. Start Habitat session
+    let habitatSyncTx: SyncTransport;
+    let habitatEphemeral: EphemeralChannel | null = this.ephemeralOverride ?? null;
+
+    if (this.syncTransportOverride) {
+      habitatSyncTx = this.syncTransportOverride;
+    } else {
+      await authenticateNodeWithServer(this.httpClient, this.identity.billingAuthKey);
+      const relay = new WebSocketRelaySyncShim({
+        httpClient: this.httpClient,
+        ...(this.webSocketFactory ? { webSocketFactory: this.webSocketFactory } : {}),
+      });
+      this.relays.push(relay);
+      habitatSyncTx = await relay.connect([this.identity.spaceDid]);
+      habitatEphemeral = relay.createEphemeralChannel(this.identity.spaceDid);
+    }
+
+    this.habitatSession = new SpaceSyncSession({
+      dataDir: this.dataDir,
+      db: this.db,
+      payloadsDir,
+      spaceDid: this.identity.spaceDid,
+      label: this.identity.subdomain ? `@${this.identity.subdomain}` : 'Habitat',
+      kind: 'homestead',
+      actorSign: this.identity.deviceSign,
+      actorX25519: this.identity.deviceX25519,
+      deviceLabel: this.identity.deviceLabel,
+      historicalEpochKeys: this.identity.historicalEpochKeys,
+      filesQuotaBytes: habitatQuotaBytes,
+      docsQuotaBytes: activeConfig.habitat.quotas.docsBytes,
+      filesFolder: activeConfig.habitat.folders.files,
+      docsFolder: activeConfig.habitat.folders.docs,
+      snapshotsPolicy: activeConfig.snapshots,
+      locksPolicy: activeConfig.locks,
+      storage: this.storage,
+      syncTransport: habitatSyncTx,
+      ephemeral: habitatEphemeral,
+      enableWebRtc: this.enableWebRtc,
+      iceServers: this.iceServers,
+      rtcPeerConnectionFactory: this.rtcPeerConnectionFactory,
+      p2pTransportOverride: this.p2pTransportOverride,
+      logger: this.logger,
+    });
+
+    this.sessions.set(this.identity.spaceDid, this.habitatSession);
+    await this.habitatSession.start();
+
+    // 2. Start joined & enabled Group Space sessions
+    for (const group of joinedGroups) {
+      const groupCfg = activeConfig.groups[group.spaceDid];
+      if (!groupCfg || !groupCfg.enabled) {
+        continue;
+      }
+
+      try {
+        const resolved = resolveGroupActorKeys(
+          group,
+          this.identity.deviceSign,
+          this.identity.deviceX25519,
+        );
+        const override = this.groupTransportOverrides?.[group.spaceDid];
+
+        let groupSyncTx: SyncTransport;
+        let groupEphemeral: EphemeralChannel | null = override?.ephemeral ?? null;
+
+        if (override) {
+          groupSyncTx = override.syncTransport;
+        } else {
+          const groupRelay = new WebSocketRelaySyncShim({
+            httpClient: this.httpClient,
+            ...(this.webSocketFactory ? { webSocketFactory: this.webSocketFactory } : {}),
+          });
+          this.relays.push(groupRelay);
+          groupSyncTx = await groupRelay.connectWithCapability({
+            spaceDid: group.spaceDid,
+            capability: resolved.capability,
+            actor: resolved.actorSign,
+          });
+          groupEphemeral = groupRelay.createEphemeralChannel(group.spaceDid);
+        }
+
+        const groupSession = new SpaceSyncSession({
+          dataDir: this.dataDir,
+          db: this.db,
+          payloadsDir,
+          spaceDid: group.spaceDid,
+          label: groupCfg.label,
+          kind: 'group',
+          actorSign: resolved.actorSign,
+          actorX25519: resolved.actorX25519,
+          deviceLabel: this.identity.deviceLabel,
+          capability: resolved.capability,
+          filesQuotaBytes: groupCfg.quotas.filesBytes,
+          docsQuotaBytes: groupCfg.quotas.docsBytes,
+          filesFolder: groupCfg.folders.files,
+          docsFolder: groupCfg.folders.docs,
+          snapshotsPolicy: activeConfig.snapshots,
+          locksPolicy: activeConfig.locks,
+          storage: this.storage,
+          syncTransport: groupSyncTx,
+          ephemeral: groupEphemeral,
+          enableWebRtc: this.enableWebRtc,
+          iceServers: this.iceServers,
+          rtcPeerConnectionFactory: this.rtcPeerConnectionFactory,
+          p2pTransportOverride: override?.p2pTransport,
+          logger: this.logger,
+        });
+
+        this.sessions.set(group.spaceDid, groupSession);
+        await groupSession.start();
+        this.logger.info(
+          `Syncing Group "${groupCfg.label}" (${group.spaceDid}) -> ${groupCfg.folders.files.path}`,
+        );
+      } catch (err) {
+        this.logger.warn(
+          `Failed to start Group "${group.label}" (${group.spaceDid}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (this.syncIntervalMs > 0) {
+      this.syncTimer = setInterval(() => {
+        void this.periodicSync();
+      }, this.syncIntervalMs);
+    }
+
+    this.running = true;
+    this.logger.info(
+      `Started node "${this.identity.deviceLabel}" (${this.identity.deviceSign.did}) syncing ${this.sessions.size} Space(s).`,
+    );
+  }
+
+  public async runSyncCycle(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      await session.runSyncCycle();
+    }
+  }
+
+  public async syncMissingFiles(): Promise<{ fetched: string[]; skippedQuota: string[] }> {
+    const fetched: string[] = [];
+    const skippedQuota: string[] = [];
+    for (const session of this.sessions.values()) {
+      const res = await session.syncMissingFiles();
+      fetched.push(...res.fetched);
+      skippedQuota.push(...res.skippedQuota);
+    }
+    return { fetched, skippedQuota };
+  }
+
+  private async periodicSync(): Promise<void> {
+    if (!this.running) {
+      return;
+    }
+    for (const session of this.sessions.values()) {
+      await session.periodicRefresh();
+    }
+  }
+
+  public async getStatus(): Promise<NodeDaemonStatus> {
+    const spaceStatuses: SpaceSessionStatus[] = [];
+    for (const session of this.sessions.values()) {
+      spaceStatuses.push(await session.getStatus());
+    }
+
+    const habitat = spaceStatuses.find((s) => s.spaceDid === this.identity.spaceDid);
+    const totalPeers = spaceStatuses.reduce((sum, s) => sum + s.connectedPeerCount, 0);
+
+    return {
+      running: this.running,
+      deviceDid: this.identity.deviceSign.did,
+      deviceLabel: this.identity.deviceLabel,
+      spaceDid: this.identity.spaceDid,
+      serverUrl: this.identity.serverUrl,
+      quotaBytes: habitat?.quotaBytes ?? this.identity.quotaBytes,
+      usedBlobBytes: habitat?.usedBlobBytes ?? 0,
+      localBlobCount: habitat?.localBlobCount ?? 0,
+      indexedFileCount: habitat?.indexedFileCount ?? 0,
+      connectedPeerCount: totalPeers,
+      webrtcEnabled: this.enableWebRtc,
+      snapshotCount: habitat?.snapshotCount ?? 0,
+      activeLockCount: habitat?.activeLockCount ?? 0,
+      groupCount: Math.max(0, spaceStatuses.length - 1),
+      spaces: spaceStatuses,
+    };
+  }
+
+  public async stop(): Promise<void> {
+    if (!this.running && !this.db) {
+      return;
+    }
+    this.running = false;
+
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+
+    for (const session of this.sessions.values()) {
+      await session.stop().catch(() => {});
+    }
+    this.sessions.clear();
+    this.habitatSession = null;
+
+    for (const relay of this.relays) {
+      await relay.disconnect().catch(() => {});
+    }
+    this.relays.length = 0;
+
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore
+      }
+      this.db = null;
+    }
+
+    this.logger.info('Node daemon stopped.');
+  }
+}

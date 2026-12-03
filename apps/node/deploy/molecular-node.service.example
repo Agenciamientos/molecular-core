@@ -1,0 +1,34 @@
+# Example systemd user unit for Molecular Companion CLI P2P Storage & Sync Node
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp molecular-node.service.example ~/.config/systemd/user/molecular-node.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now molecular-node.service
+#
+# Inspect logs:
+#   journalctl --user -u molecular-node.service -f
+
+[Unit]
+Description=Molecular Companion P2P Storage & Sync Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust Node.js / molecular-node path for your installation (e.g. nvm or /usr/local/bin)
+ExecStart=/usr/bin/env molecular-node start
+Restart=on-failure
+RestartSec=10
+Environment=NODE_ENV=production
+# Optional overrides:
+# Environment=MOLECULAR_NODE_DATA_DIR=%h/.local/share/molecular-node
+# Environment=MOLECULAR_NODE_SYNC_DIR=%h/Molecular
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
