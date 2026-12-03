@@ -1,11 +1,11 @@
-# Use Case: Family Homestead & Small Team
+# Use Case: Family Habitat & Small Team
 
 Ideal for families, households, cooperatives, and small distributed teams who want a private home for shared notes, checklists, photos/files, and conversation without big-tech accounts or ad-driven platforms.
 
 ## Recommended setup
 
 1. **Start with a Template:**
-   - Choose **Family Homestead** (for household routines, recipes, shared documents, and checklists) or **Team / Study Group** (for project docs, meeting notes, and sprint queries).
+   - Choose **Family Habitat** (for household routines, recipes, shared documents, and checklists) or **Team / Study Group** (for project docs, meeting notes, and sprint queries).
 2. **Invite your circle:**
    - Everyone joins with their own Molecular account (email + PIN recovery works great for non-technical family members).
    - Grant full **Discussion**, **Docs**, and **P2P Files** write permissions to trusted members, or keep guests Read-Only.
@@ -20,5 +20,5 @@ Ideal for families, households, cooperatives, and small distributed teams who wa
 
 ::: details Under the hood (Why this fits households & small teams)
 - **Multi-device sync:** Pair both your phone and laptop so your family or team Space stays in sync across devices.
-- **Optional Local Session Lock:** If a tablet or computer is shared, enable a **Local PIN or Passkey** in **Settings → Security** to lock your personal Homestead while keeping offline unlock instant.
+- **Optional Local Session Lock:** If a tablet or computer is shared, enable a **Local PIN or Passkey** in **Settings → Security** to lock your personal Habitat while keeping offline unlock instant.
 :::

@@ -1,6 +1,6 @@
 # Collaborative Docs & Wiki
 
-Both your personal Homestead (`/docs`) and Group Spaces (**Docs** tab) include a local-first collaborative wiki and notebook. Multiple people can edit the same page simultaneously—or edit offline and merge cleanly when reconnecting.
+Both your personal Habitat (`/docs`) and Group Spaces (**Docs** tab) include a local-first collaborative wiki and notebook. Multiple people can edit the same page simultaneously—or edit offline and merge cleanly when reconnecting.
 
 ## Organizing pages & folders
 
@@ -33,7 +33,7 @@ field: done
 ```
 ````
 
-> **Tip:** Creating a Group Space with a **Starter Template** (*University Classroom*, *Family Homestead*, or *Team / Study Group*) automatically creates working `README` pages and `query` blocks you can copy and adapt.
+> **Tip:** Creating a Group Space with a **Starter Template** (*University Classroom*, *Family Habitat*, or *Team / Study Group*) automatically creates working `README` pages and `query` blocks you can copy and adapt.
 
 ::: details Under the hood (Technical details)
 - **CRDT collaboration:** `@molecular/app-docs` (`DocsApp` + `DocCrdtSession`) uses **Yjs** CRDTs. Real-time keystrokes and active-editor presence sync over `EphemeralChannel`, while compacted encrypted snapshots persist in Willow for lossless offline merging.

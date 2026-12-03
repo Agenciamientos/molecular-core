@@ -9,7 +9,7 @@ Group Spaces let you collaborate privately with a classroom, team, study group, 
 3. Optionally choose a **Starter Template**:
    - **Blank Group** — clean slate.
    - **University Classroom** — pre-seeded `README`, syllabus/assignments folders, and live `query` views.
-   - **Family Homestead** — shared home notes, checklists, and folders.
+   - **Family Habitat** — shared home notes, checklists, and folders.
    - **Team / Study Group** — project hub, meeting notes, and task queries.
 
 You can enable or disable individual apps (*Discussion*, *P2P Files*, *Docs*, *Group Chess*) per Space at any time from the Space settings.

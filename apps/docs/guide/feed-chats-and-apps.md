@@ -6,7 +6,7 @@ Beyond your Storefront, Docs, and P2P Files, Molecular includes communication to
 
 ### Public Posts & Formatting {#public-posts-formatting}
 
-Open **Posts & Private Notes** (`/feed`) in your personal Homestead to publish updates, announcements, or articles to your public storefront and `/posts` blog.
+Open **Posts & Private Notes** (`/feed`) in your personal Habitat to publish updates, announcements, or articles to your public storefront and `/posts` blog.
 
 - **Safe Markdown formatting:** Posts support `**bold**`, `*italic*`, headings (`#`, `##`), bullet lists, blockquotes (`>`), and `https://` links. Use the composer toolbar or toggle **Preview** before publishing.
 - **Photos (up to 4 per post):** Attached photos are automatically validated, stripped of private camera/GPS EXIF metadata, and re-encoded to lightweight WebP before publishing. You can reorder photos and add captions/alt text.
@@ -40,7 +40,7 @@ You can manage all active conversations from the **Chats** tab (`/chats`).
 
 Open **Apps** from the navigation bar to see available built-in and external apps:
 
-### Habits & Tasks (Personal Homestead)
+### Habits & Tasks (Personal Habitat)
 A private, end-to-end encrypted personal tracker with:
 - **Daily Check-in** with reusable custom personal fields.
 - **Daily Habits** table with streaks and a 14-day heatmap.

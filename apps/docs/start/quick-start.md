@@ -1,6 +1,6 @@
 # Quick Start
 
-Get your Molecular homestead up and running in about 5 minutes.
+Get your Molecular habitat up and running in about 5 minutes.
 
 ## 1. Create your account
 
@@ -35,7 +35,7 @@ Having Molecular on both your phone and laptop gives you instant access and an e
 ## 5. Create or join a Group Space
 
 - Open **Groups** and click **New Group Space**.
-- Pick a **Starter Template** (*University Classroom*, *Family Homestead*, *Team / Study Group*, or *Blank Group*) to pre-populate helpful docs and folders.
+- Pick a **Starter Template** (*University Classroom*, *Family Habitat*, *Team / Study Group*, or *Blank Group*) to pre-populate helpful docs and folders.
 - Invite others with a shareable join link and approve them from the Members panel.
 
 ## Where to go next

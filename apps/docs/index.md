@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: Molecular
-  text: Your digital homestead & private group spaces
+  text: Your digital habitat & private group spaces
   tagline: Publish a fast public storefront, receive encrypted bookings, and collaborate with teams, classrooms, or family — while keeping ownership of your data.
   actions:
     - theme: brand

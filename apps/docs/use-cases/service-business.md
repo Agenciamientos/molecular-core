@@ -15,7 +15,7 @@ Ideal for independent therapists, tutors, coaches, craftspeople, consultants, re
    - For follow-up questions before an appointment, click **Start Live Chat** to talk directly with the client in an encrypted room—no app install or sign-up required for them.
 4. **Stay tidy once a month:**
    - Use **Inbox → Export & Clear** to download a CSV/JSON backup of completed bookings and free up sync storage.
-5. **Use your Homestead workspace for yourself:**
+5. **Use your Habitat workspace for yourself:**
    - Keep private client prep notes in personal **Docs** (`/docs`) and track daily routines or business tasks in **Habits & Tasks**.
 
 ::: details Under the hood (Why this works well for independent practitioners)

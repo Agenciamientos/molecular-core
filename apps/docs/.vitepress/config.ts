@@ -6,7 +6,7 @@ const FOOTER_COPYRIGHT =
 export default defineConfig({
   title: 'Molecular Docs',
   description:
-    'User guide, use cases, and technical details for Molecular — local-first digital homesteads and private group spaces.',
+    'User guide, use cases, and technical details for Molecular — local-first digital habitats and private group spaces.',
   cleanUrls: true,
   outDir: './dist',
   lastUpdated: true,
@@ -82,7 +82,7 @@ export default defineConfig({
             items: [
               { text: 'Solo Service Business', link: '/use-cases/service-business' },
               { text: 'Classroom & Study Group', link: '/use-cases/classroom-and-study-group' },
-              { text: 'Family Homestead & Small Team', link: '/use-cases/family-and-team' },
+              { text: 'Family Habitat & Small Team', link: '/use-cases/family-and-team' },
             ],
           },
           {
@@ -99,7 +99,7 @@ export default defineConfig({
           },
         ],
         footer: {
-          message: 'Local-first digital homesteads & private group spaces.',
+          message: 'Local-first digital habitats & private group spaces.',
           copyright: FOOTER_COPYRIGHT,
         },
       },

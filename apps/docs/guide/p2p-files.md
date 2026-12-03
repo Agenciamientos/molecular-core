@@ -1,6 +1,6 @@
 # P2P Files (Browser P2P Disk)
 
-Molecular lets you share files inside your personal Homestead (across your own devices) and inside Group Spaces **directly peer-to-peer**, without uploading your private files to a central cloud server.
+Molecular lets you share files inside your personal Habitat (across your own devices) and inside Group Spaces **directly peer-to-peer**, without uploading your private files to a central cloud server.
 
 ## How the Browser P2P Disk works
 

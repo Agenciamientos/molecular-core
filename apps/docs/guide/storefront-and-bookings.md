@@ -1,6 +1,6 @@
 # Storefront & Bookings
 
-Your Homestead includes a public web page (**Storefront**) paired with an end-to-end encrypted **Appointments & Contact Inbox**.
+Your Habitat includes a public web page (**Storefront**) paired with an end-to-end encrypted **Appointments & Contact Inbox**.
 
 ## Setting up your public Storefront
 

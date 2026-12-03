@@ -8,7 +8,7 @@ The **Companion Sync Node** is an optional lightweight desktop/CLI daemon you ca
 
 ## What it will unlock
 
-- **Always-on P2P seeding:** Keep your Homestead and Group Space files available 24/7, even when your phone and browser tabs are closed.
+- **Always-on P2P seeding:** Keep your Habitat and Group Space files available 24/7, even when your phone and browser tabs are closed.
 - **Large local folders (100 GB+):** Map any Space directly to a regular folder on your computer with configurable disk quotas.
 - **Flexible sync modes per folder:**
   - *Full two-way sync* (like a private, sovereign Syncthing/Dropbox across your own devices and Spaces)

@@ -3,7 +3,7 @@
 Molecular is a **local-first workspace and publishing platform**. It combines three things you normally need separate tools for:
 
 1. **A public storefront** — a fast, clean web page for your services, hours, photos, and public updates.
-2. **A private personal homestead** — your encrypted inbox for client bookings and messages, plus personal docs, files, and habit/task tracking.
+2. **A private personal habitat** — your encrypted inbox for client bookings and messages, plus personal docs, files, and habit/task tracking.
 3. **Private group spaces** — shared rooms for a team, classroom, study group, or family with discussion, collaborative docs, peer-to-peer file sharing, and modular apps.
 
 ## How it is different from typical web apps
@@ -22,7 +22,7 @@ In Molecular:
 | Concept | What it means day-to-day |
 |---|---|
 | **Your Identity** | Who you are across your devices. You can sign in easily with email + PIN recovery, or manage your own 24-word recovery phrase directly. |
-| **Your Homestead** | Your personal 1-person Space. It holds your public Storefront, your private Appointments/Inbox, your personal Docs, Files, Feed, and Habits & Tasks. |
+| **Your Habitat** | Your personal 1-person Space. It holds your public Storefront, your private Appointments/Inbox, your personal Docs, Files, Feed, and Habits & Tasks. |
 | **Group Spaces** | Shared spaces you create or join (e.g., a classroom, team, or family group). Each Space has its own members, permissions, and enabled apps. |
 
 ::: details Under the hood (Technical details)
@@ -31,7 +31,7 @@ Molecular is built around a 4-layer hierarchy:
 ```text
 Root Seed / Sovereign Identity
  └── Persona (unlinkable derived identity)
-      └── Space (1-person homestead, live chat room, or multi-member group)
+      └── Space (1-person habitat, live chat room, or multi-member group)
            ├── Roles & Capabilities (Steward / Member / Guest + per-app scopes)
            └── Installed Apps (Public Read, Public Drop-Box, or Private E2EE)
 ```
@@ -44,5 +44,5 @@ Root Seed / Sovereign Identity
 ## Next steps
 
 - Learn [How It Works](/start/how-it-works) in plain terms.
-- Follow the [Quick Start](/start/quick-start) to set up your homestead in a few minutes.
+- Follow the [Quick Start](/start/quick-start) to set up your habitat in a few minutes.
 - Browse [Use Cases](/use-cases/service-business) to see how others organize their spaces.
