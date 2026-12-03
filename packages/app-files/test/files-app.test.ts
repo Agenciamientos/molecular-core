@@ -89,6 +89,45 @@ describe('FilesApp (Willow metadata index)', () => {
     await store.close();
   });
 
+  it('prevents accidental duplicate (folder, name, sha256) records and collapses existing duplicates', async () => {
+    const { client, store } = await createTestSpaceClient();
+    const filesApp = new FilesApp({ space: client });
+
+    const sha = await computeSha256Hex(new Uint8Array([10, 20, 30]));
+    const first = await filesApp.publishFile({
+      name: 'photo.jpg',
+      folder: 'Album',
+      sizeBytes: 3,
+      sha256: sha,
+    });
+    const second = await filesApp.publishFile({
+      name: 'photo.jpg',
+      folder: 'Album',
+      sizeBytes: 3,
+      sha256: sha,
+    });
+    expect(second.id).toBe(first.id);
+    expect(await filesApp.listFiles()).toHaveLength(1);
+
+    // Simulate legacy/concurrent duplicates created with allowDuplicate: true
+    const dup1 = await filesApp.publishFile(
+      { name: 'photo.jpg', folder: 'Album', sizeBytes: 3, sha256: sha },
+      { allowDuplicate: true },
+    );
+    const dup2 = await filesApp.publishFile(
+      { name: 'photo.jpg', folder: 'Album', sizeBytes: 3, sha256: sha },
+      { allowDuplicate: true },
+    );
+    expect(await filesApp.listFiles()).toHaveLength(3);
+
+    const deduped = await filesApp.deduplicateFiles();
+    expect(deduped.keptCount).toBe(1);
+    expect(deduped.removedIds.sort()).toEqual([dup1.id, dup2.id].sort());
+    expect(await filesApp.listFiles()).toHaveLength(1);
+
+    await store.close();
+  });
+
   it('normalizes folder paths and rejects traversal segments', () => {
     expect(normalizeFolderPath(' /Docs//2026/ ')).toBe('Docs/2026');
     expect(normalizeFolderPath('   ')).toBeUndefined();

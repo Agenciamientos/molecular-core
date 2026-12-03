@@ -10,12 +10,12 @@ export interface LocalFileWriteSession {
 }
 
 /**
- * Local "Browser P2P Disk" blob storage abstraction.
+ * Local P2P Disk blob storage abstraction (browser OPFS, Node filesystem, or memory).
  * Files are keyed by (spaceDid, sha256) so identical files in a Space are deduplicated
  * and strictly isolated from server NVMe/S3 quotas.
  */
 export interface LocalFileStorage {
-  readonly backend: 'opfs' | 'memory';
+  readonly backend: 'opfs' | 'memory' | 'fs';
   hasFile(spaceDid: string, sha256: string): Promise<boolean>;
   putFile(spaceDid: string, sha256: string, data: Blob | Uint8Array): Promise<number>;
   beginWrite(spaceDid: string, sha256: string, totalBytes: number): Promise<LocalFileWriteSession>;
@@ -26,6 +26,11 @@ export interface LocalFileStorage {
     length: number,
   ): Promise<Uint8Array | null>;
   getFileBlob(spaceDid: string, sha256: string, mimeType?: string): Promise<Blob | null>;
+  /**
+   * Optional streaming SHA-256 computation over a stored blob.
+   * Implemented by filesystem-backed storage to verify multi-GB files without buffering in RAM.
+   */
+  computeSha256?(spaceDid: string, sha256: string): Promise<string | null>;
   deleteFile(spaceDid: string, sha256: string): Promise<void>;
   listFiles(spaceDid: string): Promise<LocalStoredFileInfo[]>;
   getUsageBytes(spaceDid: string): Promise<number>;

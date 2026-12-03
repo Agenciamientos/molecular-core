@@ -273,4 +273,98 @@ describe('SpaceFileTransferEngine (P2P Disk swarming & integrity)', () => {
 
     engine.close();
   });
+
+  it('uses storage.computeSha256() when available instead of buffering via getFileBlob()', async () => {
+    const spaceDid = 'did:key:z6MkSpaceStreamHash';
+    const hub = new MockEphemeralHub();
+    const mesh = new MockP2pMesh();
+
+    const data = new Uint8Array(12_000).map((_, i) => (i * 7) & 0xff);
+    const sha256 = await computeSha256Hex(data);
+    const record = makeFileRecord(sha256, data.byteLength, 4096);
+
+    const storageA = new MemoryFileStorage();
+    await storageA.putFile(spaceDid, sha256, data);
+
+    const baseStorageB = new MemoryFileStorage();
+    let computeSha256Called = false;
+    let getFileBlobCalled = false;
+    const streamingStorageB: typeof baseStorageB & {
+      computeSha256: (s: string, h: string) => Promise<string | null>;
+    } = Object.assign(baseStorageB, {
+      getFileBlob: async (...args: Parameters<typeof baseStorageB.getFileBlob>) => {
+        getFileBlobCalled = true;
+        return MemoryFileStorage.prototype.getFileBlob.apply(baseStorageB, args);
+      },
+      computeSha256: async (s: string, h: string) => {
+        computeSha256Called = true;
+        const blob = await MemoryFileStorage.prototype.getFileBlob.call(baseStorageB, s, h);
+        return blob ? computeSha256Hex(blob) : null;
+      },
+    });
+
+    const engineA = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageA,
+      ephemeral: hub.createChannel('peer-a'),
+      transport: mesh.createTransport('peer-a'),
+    });
+    const engineB = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: streamingStorageB,
+      ephemeral: hub.createChannel('peer-b'),
+      transport: mesh.createTransport('peer-b'),
+    });
+
+    await engineA.start();
+    await engineB.start();
+    await flushTicks();
+
+    await engineB.fetchFile(record);
+    expect(computeSha256Called).toBe(true);
+    expect(getFileBlobCalled).toBe(false);
+    expect(await streamingStorageB.hasFile(spaceDid, sha256)).toBe(true);
+
+    engineA.close();
+    engineB.close();
+  });
+
+  it('chunks large local inventories (>1000 hashes) across multiple presence frames', async () => {
+    const spaceDid = 'did:key:z6MkSpaceLargeInventory';
+    const hub = new MockEphemeralHub();
+    const mesh = new MockP2pMesh();
+
+    const totalHashes = 1_050;
+    const fakeHashes = Array.from({ length: totalHashes }, (_, i) =>
+      i.toString(16).padStart(64, '0'),
+    );
+
+    const baseStorageA = new MemoryFileStorage();
+    baseStorageA.listFiles = async () =>
+      fakeHashes.map((sha256) => ({ sha256, sizeBytes: 1 }));
+
+    const storageB = new MemoryFileStorage();
+    const engineA = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: baseStorageA,
+      ephemeral: hub.createChannel('peer-a'),
+      transport: mesh.createTransport('peer-a'),
+    });
+    const engineB = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageB,
+      ephemeral: hub.createChannel('peer-b'),
+      transport: mesh.createTransport('peer-b'),
+    });
+
+    await engineA.start();
+    await engineB.start();
+    await flushTicks();
+
+    expect(engineB.getSeedersForHash(fakeHashes[0]!)).toEqual(['peer-a']);
+    expect(engineB.getSeedersForHash(fakeHashes[1_049]!)).toEqual(['peer-a']);
+
+    engineA.close();
+    engineB.close();
+  });
 });

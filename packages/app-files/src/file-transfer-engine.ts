@@ -16,6 +16,7 @@ const CHUNK_STATUS_NOT_FOUND = 1;
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_CHUNK_TIMEOUT_MS = 10_000;
 const MAX_CHUNKS_PER_REQ_RETRIES = 3;
+const MAX_HASHES_PER_PRESENCE_MSG = 1_000;
 const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 /**
@@ -57,7 +58,14 @@ export interface SpaceFileTransferEngineOptions {
 }
 
 type PresenceMessage =
-  | { v: 1; type: 'have'; peerId: string; hashes: string[] }
+  | {
+      v: 1;
+      type: 'have';
+      peerId: string;
+      hashes: string[];
+      batchIndex?: number;
+      batchCount?: number;
+    }
   | { v: 1; type: 'who-has'; peerId: string };
 
 interface ChunkRequestMessage {
@@ -186,16 +194,41 @@ export class SpaceFileTransferEngine {
     }
     const localFiles = await this.storage.listFiles(this.spaceDid);
     const hashes = localFiles.map((f) => f.sha256);
-    const msg: PresenceMessage = {
-      v: 1,
-      type: 'have',
-      peerId: this.transport.peerId,
-      hashes,
-    };
-    try {
-      await this.ephemeral.publish(FILES_PRESENCE_TOPIC, utf8ToBytes(JSON.stringify(msg)));
-    } catch {
-      // Presence publish is best-effort
+
+    if (hashes.length <= MAX_HASHES_PER_PRESENCE_MSG) {
+      const msg: PresenceMessage = {
+        v: 1,
+        type: 'have',
+        peerId: this.transport.peerId,
+        hashes,
+      };
+      try {
+        await this.ephemeral.publish(FILES_PRESENCE_TOPIC, utf8ToBytes(JSON.stringify(msg)));
+      } catch {
+        // Presence publish is best-effort
+      }
+      return;
+    }
+
+    const batchCount = Math.ceil(hashes.length / MAX_HASHES_PER_PRESENCE_MSG);
+    for (let batchIndex = 0; batchIndex < batchCount; batchIndex += 1) {
+      const slice = hashes.slice(
+        batchIndex * MAX_HASHES_PER_PRESENCE_MSG,
+        (batchIndex + 1) * MAX_HASHES_PER_PRESENCE_MSG,
+      );
+      const msg: PresenceMessage = {
+        v: 1,
+        type: 'have',
+        peerId: this.transport.peerId,
+        hashes: slice,
+        batchIndex,
+        batchCount,
+      };
+      try {
+        await this.ephemeral.publish(FILES_PRESENCE_TOPIC, utf8ToBytes(JSON.stringify(msg)));
+      } catch {
+        // Presence publish is best-effort
+      }
     }
   }
 
@@ -377,12 +410,17 @@ export class SpaceFileTransferEngine {
       emit('verifying');
       await session.commit();
 
-      const blob = await this.storage.getFileBlob(this.spaceDid, hash, record.mimeType);
-      if (!blob) {
-        throw new Error('Failed to read fetched file from Browser P2P Disk.');
+      let actualSha256: string | null = null;
+      if (typeof this.storage.computeSha256 === 'function') {
+        actualSha256 = await this.storage.computeSha256(this.spaceDid, hash);
+      } else {
+        const blob = await this.storage.getFileBlob(this.spaceDid, hash, record.mimeType);
+        if (!blob) {
+          throw new Error('Failed to read fetched file from local P2P Disk.');
+        }
+        actualSha256 = await computeSha256Hex(blob);
       }
-      const actualSha256 = await computeSha256Hex(blob);
-      if (actualSha256 !== hash) {
+      if (!actualSha256 || actualSha256.toLowerCase() !== hash) {
         await this.storage.deleteFile(this.spaceDid, hash);
         throw new Error('File integrity check failed (SHA-256 mismatch).');
       }
@@ -546,7 +584,13 @@ export class SpaceFileTransferEngine {
     }
 
     if (msg.type === 'have' && Array.isArray(msg.hashes)) {
-      const validHashes = new Set<string>();
+      const batchIndex = typeof msg.batchIndex === 'number' && Number.isInteger(msg.batchIndex)
+        ? msg.batchIndex
+        : 0;
+      const validHashes =
+        batchIndex > 0
+          ? new Set(this.peerHashes.get(msg.peerId) ?? [])
+          : new Set<string>();
       for (const h of msg.hashes) {
         if (typeof h === 'string' && /^[0-9a-f]{64}$/i.test(h)) {
           validHashes.add(h.toLowerCase());

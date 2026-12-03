@@ -141,13 +141,30 @@ export class FilesApp {
     this.appId = options.appId ?? DEFAULT_FILES_APP_ID;
   }
 
-  public async publishFile(input: FileRecordInput): Promise<FileRecord> {
+  public async publishFile(
+    input: FileRecordInput,
+    options?: { allowDuplicate?: boolean },
+  ): Promise<FileRecord> {
     const parsed = FileRecordInputSchema.parse(input);
     const now = Date.now();
     const chunkSize = parsed.chunkSize ?? DEFAULT_FILE_CHUNK_BYTES;
     const chunkCount = parsed.sizeBytes === 0 ? 0 : Math.ceil(parsed.sizeBytes / chunkSize);
     const folder = normalizeFolderPath(parsed.folder);
     const name = sanitizeFileName(parsed.name);
+    const normalizedSha = parsed.sha256.toLowerCase();
+
+    if (!options?.allowDuplicate) {
+      const existing = await this.listFiles({ reverse: false });
+      const match = existing.find(
+        (r) =>
+          (r.folder ?? '') === (folder ?? '') &&
+          r.name === name &&
+          r.sha256.toLowerCase() === normalizedSha,
+      );
+      if (match) {
+        return match;
+      }
+    }
 
     const record: FileRecord = FileRecordSchema.parse({
       id: createSortableFileId(now),
@@ -155,7 +172,7 @@ export class FilesApp {
       ...(folder ? { folder } : {}),
       mimeType: parsed.mimeType || 'application/octet-stream',
       sizeBytes: parsed.sizeBytes,
-      sha256: parsed.sha256.toLowerCase(),
+      sha256: normalizedSha,
       chunkSize,
       chunkCount,
       ...(parsed.description ? { description: parsed.description } : {}),
@@ -168,6 +185,30 @@ export class FilesApp {
     await this.space.putAppJson(this.appId, record.id, record, 'private');
 
     return record;
+  }
+
+  /**
+   * Collapses duplicate FileRecord entries sharing the exact same (folder, name, sha256),
+   * keeping the earliest canonical record and deleting redundant metadata entries.
+   */
+  public async deduplicateFiles(): Promise<{ removedIds: string[]; keptCount: number }> {
+    const all = await this.listFiles({ reverse: false });
+    const seen = new Set<string>();
+    const removedIds: string[] = [];
+    let keptCount = 0;
+
+    for (const rec of all) {
+      const key = `${rec.folder ?? ''}::${rec.name}::${rec.sha256.toLowerCase()}`;
+      if (seen.has(key)) {
+        await this.deleteFile(rec.id);
+        removedIds.push(rec.id);
+      } else {
+        seen.add(key);
+        keptCount += 1;
+      }
+    }
+
+    return { removedIds, keptCount };
   }
 
   public async getFile(id: string): Promise<FileRecord | null> {
