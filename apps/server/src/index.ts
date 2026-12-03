@@ -5,6 +5,7 @@ export {
   randomOpaqueToken,
   sha256Hex,
   signUploadGrantToken,
+  timingSafeEqualString,
   verifyUploadGrantToken,
 } from './auth/crypto.js';
 export { ResendMailer, type ResendMailerOptions } from './auth/resend-mailer.js';
@@ -73,6 +74,7 @@ export {
   PLAN_TIER_PRESETS,
   type S3Config,
   type ServerConfig,
+  type ThemeSidecarConfig,
   type VapidConfig,
 } from './config.js';
 export {
@@ -85,11 +87,14 @@ export {
   type InboxBufferRow,
   type MediaAssetRow,
   type MediaUploadGrantRow,
+  type PlanVoucherRow,
+  type PlanVoucherStatus,
   type PushSubscriptionRow,
   type ServerStats,
   type SessionRow,
   type SpaceRow,
 } from './db/control-plane.js';
+export { generateVoucherCode, hashVoucherCode } from './db/vouchers.js';
 export {
   type BotChallengeVerificationInput,
   type BotChallengeVerifier,
@@ -129,6 +134,13 @@ export {
   resolveSpaceRecordByHandleOrAlias,
   resolveStorefrontSpace,
 } from './routes/discovery.js';
+export {
+  assertCoreHost,
+  extractBearerToken,
+  type HostContext,
+  resolveHostContext,
+  sendZodError,
+} from './routes/helpers.js';
 export type { SyncWsController } from './routes/sync-ws.js';
 export {
   createMolecularServer,

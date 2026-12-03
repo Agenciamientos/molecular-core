@@ -17,7 +17,6 @@ import {
 } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createAdminPlugin } from '../src/admin/index.js';
 import {
   createMolecularServer,
   type CustomDomainDnsResolver,
@@ -25,7 +24,6 @@ import {
   normalizeAndValidateCustomDomain,
   verifyCustomDomainDns,
 } from '../src/index.js';
-import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 function createMockDnsResolver(records: {
   cname?: Record<string, string[]>;
@@ -180,7 +178,6 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
       aaaa: {},
     };
 
-    const admin = createAdminPlugin();
     const server = await createMolecularServer({
       config: {
         dataDir,
@@ -193,7 +190,6 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
         botChallenge: { mode: 'none', powDifficulty: 10 },
       },
       dnsResolver: createMockDnsResolver(dnsRecords),
-      plugins: [createStorefrontPlugin(), admin.plugin],
     });
     servers.push(server);
     const baseUrl = await server.start();
@@ -206,18 +202,16 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     );
 
     // 2. Starter plan also rejected (Pro-only)
-    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
+    server.controlDb.updateAccountLimits(owner.reg.accountId, {
       planTier: 'starter',
-      reason: 'test starter',
     });
     await expect(owner.relay.setCustomDomain(owner.spaceKey.did, 'www.studiopro.org')).rejects.toThrow(
       /Pro plan/i,
     );
 
     // 3. Upgrade to Pro -> setCustomDomain succeeds in pending state
-    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
+    server.controlDb.updateAccountLimits(owner.reg.accountId, {
       planTier: 'pro',
-      reason: 'test pro',
     });
 
     // Publish site.json to the Space via WS sync
@@ -271,7 +265,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
 
     const storefrontPending = await server.app.inject({
       method: 'GET',
-      url: '/',
+      url: '/site.json',
       headers: { 'x-molecular-host': 'www.studiopro.org' },
     });
     expect(storefrontPending.statusCode).toBe(404);
@@ -307,10 +301,10 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     });
     expect(askForwarded.statusCode).toBe(403);
 
-    // Storefront serves rendered HTML on the verified custom domain
+    // Public discovery serves validated site.json on the verified custom domain
     const storefrontOk = await server.app.inject({
       method: 'GET',
-      url: '/',
+      url: '/site.json',
       headers: { 'x-molecular-host': 'www.studiopro.org' },
     });
     expect(storefrontOk.statusCode).toBe(200);
@@ -318,18 +312,16 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
 
     // 6. Another Pro account cannot steal the domain
     const other = await setupOwner(baseUrl, 'other-pro');
-    admin.adminService!.updateAccountPlan(other.reg.accountId, {
+    server.controlDb.updateAccountLimits(other.reg.accountId, {
       planTier: 'pro',
-      reason: 'test other pro',
     });
     await expect(
       other.relay.setCustomDomain(other.spaceKey.did, 'www.studiopro.org'),
     ).rejects.toThrow(/already connected/i);
 
-    // 7. Downgrade from Pro to Starter immediately disables Caddy tls-ask and storefront serving
-    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
+    // 7. Downgrade from Pro to Starter immediately disables Caddy tls-ask and site.json discovery
+    server.controlDb.updateAccountLimits(owner.reg.accountId, {
       planTier: 'starter',
-      reason: 'downgrade test',
     });
     const askDowngraded = await server.app.inject({
       method: 'GET',
@@ -339,7 +331,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
 
     const storefrontDowngraded = await server.app.inject({
       method: 'GET',
-      url: '/',
+      url: '/site.json',
       headers: { 'x-molecular-host': 'www.studiopro.org' },
     });
     expect(storefrontDowngraded.statusCode).toBe(404);
@@ -349,19 +341,17 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     expect(cleared.customDomain).toBeNull();
     expect(cleared.customDomainStatus).toBeNull();
 
-    // 9. Admin CLI/service override works on Pro account
-    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
+    // 9. Control-plane verified custom domain override works on Pro account
+    server.controlDb.updateAccountLimits(owner.reg.accountId, {
       planTier: 'pro',
-      reason: 're-upgrade',
     });
-    const adminRes = admin.adminService!.setSpaceCustomDomain(owner.spaceKey.did, {
+    const updatedSpace = server.controlDb.setSpaceCustomDomainAdmin({
+      spaceDid: owner.spaceKey.did,
       domain: 'agenciamientos.org',
       verified: true,
-      reason: 'Agency client',
-      actor: 'admin-cli',
     });
-    expect(adminRes.space.customDomain).toBe('agenciamientos.org');
-    expect(adminRes.space.customDomainStatus).toBe('verified');
+    expect(updatedSpace.custom_domain).toBe('agenciamientos.org');
+    expect(updatedSpace.custom_domain_status).toBe('verified');
 
     const askAdmin = await server.app.inject({
       method: 'GET',

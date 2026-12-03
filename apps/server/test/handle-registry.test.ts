@@ -20,15 +20,12 @@ import {
 } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { type AdminService, createAdminPlugin, runAdminCli } from '../src/admin/index.js';
 import {
   createMolecularServer,
   type MolecularServerInstance,
 } from '../src/index.js';
-import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-const ADMIN_TOKEN = 'handle-registry-test-admin-token-32chars';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -43,12 +40,9 @@ afterEach(async () => {
 
 async function startClockedServer(getNow: () => number): Promise<{
   server: MolecularServerInstance;
-  adminService: AdminService;
   baseUrl: string;
-  adminUrl: string;
 }> {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'molecular-handles-'));
-  const admin = createAdminPlugin();
   const server = await createMolecularServer({
     config: {
       host: '127.0.0.1',
@@ -62,24 +56,16 @@ async function startClockedServer(getNow: () => number): Promise<{
       handleReservationDays: 30,
       abuseContactEmail: 'abuse@molpub.online',
       botChallenge: { mode: 'none', powDifficulty: 1 },
-      admin: {
-        host: '127.0.0.1',
-        port: 0,
-        token: ADMIN_TOKEN,
-        sessionTtlSeconds: 3600,
-      },
     },
     now: getNow,
-    plugins: [createStorefrontPlugin(), admin.plugin],
   });
 
   const baseUrl = await server.start();
-  const adminUrl = admin.adminAddress!;
   cleanups.push(async () => {
     await server.close();
     await fs.rm(dataDir, { recursive: true, force: true });
   });
-  return { server, adminService: admin.adminService!, baseUrl, adminUrl };
+  return { server, baseUrl };
 }
 
 async function createPublishedSpace(baseUrl: string, name: string) {
@@ -145,7 +131,7 @@ async function createPublishedSpace(baseUrl: string, name: string) {
 describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Signed Proofs', () => {
   it('reserves clean vanity handles for 30 days on Free signup, blocks squatting, enforces paid claim, preserves 301 alias, and verifies Ed25519 lease receipts', async () => {
     let clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, adminService, baseUrl } = await startClockedServer(() => clockMs);
+    const { server, baseUrl } = await startClockedServer(() => clockMs);
 
     // 0. Discover registry public signing key
     const regDiscoveryRes = await fetch(`${baseUrl}/.well-known/molecular-registry.json`, {
@@ -247,10 +233,8 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
     // 4. Bob (Paid Starter) cannot steal "cedar" during Alice's 30-day reservation
     const bob = await createPublishedSpace(baseUrl, 'Bob Copycat');
-    adminService.updateAccountPlan(bob.identity.getAccountId()!, {
+    server.controlDb.updateAccountLimits(bob.identity.getAccountId()!, {
       planTier: 'starter',
-      reason: 'test-paid-bob',
-      actor: 'test',
     });
 
     await expect(
@@ -267,10 +251,8 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     } satisfies Partial<ShimHttpError>);
 
     // 6. Upgrade Alice to Starter -> claims "cedar" vanity subdomain cleanly
-    adminService.updateAccountPlan(alice.identity.getAccountId()!, {
+    server.controlDb.updateAccountLimits(alice.identity.getAccountId()!, {
       planTier: 'starter',
-      reason: 'test-paid-alice',
-      actor: 'test',
     });
 
     const claimed = await alice.relay.claimHandle(alice.spaceKey.did, 'cedar');
@@ -284,17 +266,13 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
       }),
     ).toBe(true);
 
-    // 7. New dedicated subdomain serves site + OpenGraph + abuse report link + signed proof; old free handle 301-redirects
-    const liveSubdomainRes = await fetch(`${baseUrl}/`, {
+    // 7. New dedicated subdomain serves site.json + signed proof; old free handle 301-redirects
+    const liveSubdomainRes = await fetch(`${baseUrl}/site.json`, {
       headers: { 'x-molecular-host': 'cedar.sites.localhost' },
     });
     expect(liveSubdomainRes.status).toBe(200);
-    const liveHtml = await liveSubdomainRes.text();
-    expect(liveHtml).toContain('Cedar Studio');
-    expect(liveHtml).toContain('property="og:title" content="Cedar Studio"');
-    expect(liveHtml).toContain('property="og:url" content="http://cedar.sites.localhost/"');
-    expect(liveHtml).toContain('name="twitter:card"');
-    expect(liveHtml).toContain('mailto:abuse@molpub.online');
+    const liveSiteJson = await liveSubdomainRes.text();
+    expect(liveSiteJson).toContain('Cedar Studio');
 
     const paidProofRes = await fetch(`${baseUrl}/.well-known/handle-proof.json`, {
       headers: { 'x-molecular-host': 'cedar.sites.localhost' },
@@ -306,19 +284,14 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
       }),
     ).toBe(true);
 
-    const oldAliasHome = await fetch(`${baseUrl}/@${aliceFreeHandle}`, {
+    const oldAliasSiteJson = await fetch(`${baseUrl}/@${aliceFreeHandle}/site.json`, {
       headers: { 'x-molecular-host': 'sites.localhost' },
       redirect: 'manual',
     });
-    expect(oldAliasHome.status).toBe(301);
-    expect(oldAliasHome.headers.get('location')).toBe('http://cedar.sites.localhost/');
-
-    const oldAliasPosts = await fetch(`${baseUrl}/@${aliceFreeHandle}/posts`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-      redirect: 'manual',
-    });
-    expect(oldAliasPosts.status).toBe(301);
-    expect(oldAliasPosts.headers.get('location')).toBe('http://cedar.sites.localhost/posts');
+    expect(oldAliasSiteJson.status).toBe(301);
+    expect(oldAliasSiteJson.headers.get('location')).toBe(
+      'http://cedar.sites.localhost/site.json',
+    );
 
     const oldAliasProof = await fetch(`${baseUrl}/@${aliceFreeHandle}/handle-proof.json`, {
       headers: { 'x-molecular-host': 'sites.localhost' },
@@ -330,9 +303,9 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     );
   });
 
-  it('releases expired 30-day reservations to the open paid market and supports admin CLI spaces set-handle', async () => {
+  it('releases expired 30-day reservations to the open paid market', async () => {
     let clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, adminService, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
+    const { server, baseUrl } = await startClockedServer(() => clockMs);
 
     // Carol (Free) reserves "mesa"
     const carol = await createPublishedSpace(baseUrl, 'Mesa Cafe');
@@ -357,10 +330,8 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
     // Dave (Paid Starter) claims "mesa" after expiry
     const dave = await createPublishedSpace(baseUrl, 'Mesa Pro Studio');
-    adminService.updateAccountPlan(dave.identity.getAccountId()!, {
+    server.controlDb.updateAccountLimits(dave.identity.getAccountId()!, {
       planTier: 'starter',
-      reason: 'test-paid-dave',
-      actor: 'test',
     });
 
     const daveReg = await dave.relay.registerSpace({
@@ -371,201 +342,5 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     const tDave = await dave.relay.connect([dave.spaceKey.did]);
     await dave.store.sync(tDave);
     await dave.relay.disconnect();
-
-    // Admin CLI renames Dave's handle from "mesa" -> "mesa-pro"
-    const out: string[] = [];
-    const errOut: string[] = [];
-    const exitCode = await runAdminCli(
-      [
-        '--url',
-        adminUrl,
-        '--token',
-        ADMIN_TOKEN,
-        '--actor',
-        'test-cli',
-        'spaces',
-        'set-handle',
-        'mesa',
-        'mesa-pro',
-        '--reason',
-        'Rebrand',
-        '--json',
-      ],
-      {
-        stdout: (line) => out.push(line),
-        stderr: (line) => errOut.push(line),
-      },
-    );
-    expect(errOut.join('\n')).toBe('');
-    expect(exitCode).toBe(0);
-
-    const parsed = JSON.parse(out.join('\n')) as {
-      space: { subdomain: string };
-      previousHandle: string;
-      leaseReceipt: unknown;
-    };
-    expect(parsed.previousHandle).toBe('mesa');
-    expect(parsed.space.subdomain).toBe('mesa-pro');
-    expect(
-      verifyHandleLeaseReceipt(parsed.leaseReceipt, {
-        expectedIssuerDid: server.handleRegistrySigner.issuerDid,
-      }),
-    ).toBe(true);
-
-    // Old "mesa" pathed link now 301-redirects to "mesa-pro.sites.localhost"
-    const aliasRedirect = await fetch(`${baseUrl}/@mesa`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-      redirect: 'manual',
-    });
-    expect(aliasRedirect.status).toBe(301);
-    expect(aliasRedirect.headers.get('location')).toBe('http://mesa-pro.sites.localhost/');
-  });
-
-  it('creates, lists, revokes, and atomically redeems single-use plan activation vouchers to unlock vanity subdomain claims', async () => {
-    const clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, adminService, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
-
-    const runCli = async (args: string[]) => {
-      const out: string[] = [];
-      const err: string[] = [];
-      const code = await runAdminCli(
-        ['--url', adminUrl, '--token', ADMIN_TOKEN, '--actor', 'test-cli', ...args],
-        {
-          stdout: (line) => out.push(line),
-          stderr: (line) => err.push(line),
-        },
-      );
-      return { code, stdout: out.join('\n'), stderr: err.join('\n') };
-    };
-
-    // 1. Admin CLI mints 2 single-use Starter vouchers
-    const createRes = await runCli([
-      'vouchers',
-      'create',
-      '--tier',
-      'starter',
-      '--days',
-      '365',
-      '--count',
-      '2',
-      '--note',
-      'Pilot launch',
-      '--json',
-    ]);
-    expect(createRes.code).toBe(0);
-    const created = JSON.parse(createRes.stdout) as {
-      vouchers: Array<{ id: string; code: string; codePrefix: string; planTier: string }>;
-    };
-    expect(created.vouchers).toHaveLength(2);
-    const [v1, v2] = created.vouchers;
-    expect(v1!.code).toMatch(/^MOL-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-
-    // 2. Listing vouchers never leaks plaintext codes
-    const listRes = await runCli(['vouchers', 'list', '--json']);
-    expect(listRes.code).toBe(0);
-    expect(listRes.stdout).not.toContain(v1!.code);
-    expect(listRes.stdout).toContain(v1!.codePrefix);
-
-    // 3. Revoke voucher #2
-    const revokeRes = await runCli(['vouchers', 'revoke', v2!.id, '--reason', 'Voided']);
-    expect(revokeRes.code).toBe(0);
-
-    // 4. Free user registers "luna" (gets luna-xyz + 30d hold on luna)
-    const user = await createPublishedSpace(baseUrl, 'Luna Bakery');
-    const reg = await user.relay.registerSpace({
-      spaceDid: user.spaceKey.did,
-      subdomain: 'luna',
-    });
-    expect(reg.subdomain).toMatch(/^luna-[a-z]{3}$/);
-    expect(reg.reservedHandle?.handle).toBe('luna');
-
-    // Revoked voucher fails with 400 VOUCHER_INVALID
-    await expect(user.relay.redeemVoucher(v2!.code)).rejects.toMatchObject({
-      status: 400,
-      code: 'VOUCHER_INVALID',
-    } satisfies Partial<ShimHttpError>);
-
-    // 5. Redeem valid voucher #1 (lowercase + stripped hyphens to test normalization)
-    const redeemed = await user.relay.redeemVoucher(v1!.code.toLowerCase().replace(/-/g, ''));
-    expect(redeemed.planTier).toBe('starter');
-    expect(redeemed.quota.planTier).toBe('starter');
-    expect(redeemed.planExpiresAt).toBe(new Date(clockMs + 365 * MS_PER_DAY).toISOString());
-
-    // Double-redemption is rejected
-    await expect(user.relay.redeemVoucher(v1!.code)).rejects.toMatchObject({
-      status: 400,
-      code: 'VOUCHER_INVALID',
-    } satisfies Partial<ShimHttpError>);
-
-    // User can now claim their reserved vanity subdomain immediately!
-    const claimed = await user.relay.claimHandle(user.spaceKey.did, 'luna');
-    expect(claimed.subdomain).toBe('luna');
-    expect(claimed.handleLease?.payload.kind).toBe('vanity_subdomain');
-
-    // 6. Pro account cannot accidentally burn a Starter voucher (409 ALREADY_HIGHER_TIER)
-    const v3Res = await runCli(['vouchers', 'create', '--tier', 'starter', '--json']);
-    const v3 = (JSON.parse(v3Res.stdout) as { vouchers: Array<{ id: string; code: string }> })
-      .vouchers[0]!;
-    adminService.updateAccountPlan(user.identity.getAccountId()!, {
-      planTier: 'pro',
-      reason: 'pro-upgrade',
-      actor: 'test',
-    });
-    await expect(user.relay.redeemVoucher(v3.code)).rejects.toMatchObject({
-      status: 409,
-      code: 'ALREADY_HIGHER_TIER',
-    } satisfies Partial<ShimHttpError>);
-    // Confirm v3 remained unconsumed (active)
-    expect(server.controlDb.findPlanVoucherById(v3.id)?.status).toBe('active');
-
-    // 7. Admin HTML Dashboard: login + create & revoke voucher via CSRF-protected HTML forms
-    const loginRes = await fetch(`${adminUrl}/admin/login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: adminUrl,
-      },
-      body: new URLSearchParams({ token: ADMIN_TOKEN }).toString(),
-      redirect: 'manual',
-    });
-    expect(loginRes.status).toBe(302);
-    const cookieHeader = (loginRes.headers.get('set-cookie') ?? '').split(';')[0]!;
-    expect(cookieHeader).toContain('molecular_admin_sid=');
-
-    const vouchersPageRes = await fetch(`${adminUrl}/admin/vouchers`, {
-      headers: { Cookie: cookieHeader },
-    });
-    expect(vouchersPageRes.status).toBe(200);
-    const vouchersHtml = await vouchersPageRes.text();
-    const csrfMatch = vouchersHtml.match(/name="_csrf" value="([^"]+)"/);
-    expect(csrfMatch?.[1]).toBeTruthy();
-    const csrfToken = csrfMatch![1]!;
-
-    const htmlCreateRes = await fetch(`${adminUrl}/admin/vouchers/create`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: cookieHeader,
-        Origin: adminUrl,
-      },
-      body: new URLSearchParams({
-        _csrf: csrfToken,
-        planTier: 'pro',
-        durationDays: '90',
-        count: '1',
-        note: 'Admin UI test',
-      }).toString(),
-    });
-    expect(htmlCreateRes.status).toBe(200);
-    const createdHtml = await htmlCreateRes.text();
-    expect(createdHtml).toContain('Newly Generated Activation Codes');
-    const codeMatch = createdHtml.match(/MOL-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/);
-    expect(codeMatch?.[0]).toBeTruthy();
-
-    // Subsequent GET /admin/vouchers no longer shows the plaintext code
-    const reloadHtml = await (
-      await fetch(`${adminUrl}/admin/vouchers`, { headers: { Cookie: cookieHeader } })
-    ).text();
-    expect(reloadHtml).not.toContain(codeMatch![0]);
   });
 });

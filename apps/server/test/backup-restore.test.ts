@@ -23,22 +23,21 @@ import {
 import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createAdminPlugin, runAdminCli } from '../src/admin/index.js';
 import {
   createMolecularServer,
+  createOfflineEncryptedSnapshot,
   decryptSnapshotEnvelope,
   encryptSnapshotEnvelope,
   isAllowedSnapshotRelativePath,
+  LocalDiskBackupStorageAdapter,
   LocalDiskObjectStorageAdapter,
   MemoryMailer,
   MemoryPushSender,
   type MolecularServerInstance,
   packSnapshotBundle,
+  restoreEncryptedSnapshot,
   unpackSnapshotBundle,
 } from '../src/index.js';
-import { createStorefrontPlugin } from '../src/storefront/index.js';
-
-const ADMIN_TOKEN = 'backup-test-admin-secret-token-2026';
 
 const activeServers: MolecularServerInstance[] = [];
 const tempDirs: string[] = [];
@@ -51,17 +50,6 @@ afterEach(async () => {
     await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
-
-async function execCli(args: string[], env: NodeJS.ProcessEnv) {
-  const out: string[] = [];
-  const err: string[] = [];
-  const code = await runAdminCli(args, {
-    env,
-    stdout: (line) => out.push(line),
-    stderr: (line) => err.push(line),
-  });
-  return { code, stdout: out.join('\n'), stderr: err.join('\n') };
-}
 
 describe('Encrypted Cold-Snapshot Crypto & Bundle Validation', () => {
   it('authenticates header + payload with AES-256-GCM and rejects wrong keys, tampering, and disallowed paths', () => {
@@ -133,13 +121,15 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
 
     const vaultKek = new Uint8Array(crypto.randomBytes(32));
     const backupKey = new Uint8Array(crypto.randomBytes(32));
-    const backupKeyB64 = Buffer.from(backupKey).toString('base64url');
+    const backupConfig = {
+      encryptionKey: backupKey,
+      keyId: 'backup-v1',
+      prefix: 'backups/',
+      retentionCount: 2,
+      includeLocalMedia: true,
+      localDir: backupDir,
+    };
 
-    // Place a decoy .dev-vault-kek in dataDir1 to prove secrets are NEVER archived
-    await fs.mkdir(dataDir1, { recursive: true });
-    await fs.writeFile(path.join(dataDir1, '.dev-vault-kek'), 'must-never-be-backed-up');
-
-    const admin1 = createAdminPlugin();
     const server1 = await createMolecularServer({
       config: {
         host: '127.0.0.1',
@@ -150,31 +140,16 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
         vaultKek,
         allowDevHostHeader: true,
         botChallenge: { mode: 'none', powDifficulty: 0 },
-        admin: {
-          host: '127.0.0.1',
-          port: 0,
-          token: ADMIN_TOKEN,
-          sessionTtlSeconds: 3600,
-        },
-        backup: {
-          encryptionKey: backupKey,
-          keyId: 'backup-v1',
-          prefix: 'backups/',
-          retentionCount: 2,
-          includeLocalMedia: true,
-          localDir: backupDir,
-        },
+        backup: backupConfig,
       },
       mailer: new MemoryMailer(),
       pushSender: new MemoryPushSender(),
       objectStorage: new LocalDiskObjectStorageAdapter(path.join(dataDir1, 'media')),
-      plugins: [createStorefrontPlugin(), admin1.plugin],
     });
 
     const baseUrl1 = await server1.start();
     server1.config.publicBaseUrl = baseUrl1;
     activeServers.push(server1);
-    const adminUrl1 = admin1.adminAddress!;
 
     // 1. Seed real user data: sovereign identity, Space, media upload, storefront, WS sync, Drop-Box booking
     const http1 = new ShimHttpClient({ baseUrl: baseUrl1 });
@@ -277,42 +252,27 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
       envelope: bookingEnvelope,
     });
 
-    const cliEnv: NodeJS.ProcessEnv = {
-      MOLECULAR_ADMIN_URL: adminUrl1,
-      MOLECULAR_ADMIN_TOKEN: ADMIN_TOKEN,
-      MOLECULAR_ADMIN_ACTOR: 'backup-drill',
-      MOLECULAR_DATA_DIR: dataDir1,
-      MOLECULAR_BACKUP_KEY: backupKeyB64,
-      MOLECULAR_BACKUP_DIR: backupDir,
-      MOLECULAR_BACKUP_RETENTION_COUNT: '2',
-      MOLECULAR_BACKUP_INCLUDE_LOCAL_MEDIA: 'true',
-    };
+    // Place a decoy .dev-vault-kek in dataDir1 to prove secrets are NEVER archived
+    await fs.writeFile(path.join(dataDir1, '.dev-vault-kek'), 'must-never-be-backed-up');
 
-    // 2. Create 3 snapshots (2 via live API + 1 via offline run-cron) and verify retention keeps 2
-    const snap1 = await execCli(['backup', 'create', '--json'], cliEnv);
-    expect(snap1.code).toBe(0);
-    const snap2 = await execCli(['backup', 'create', '--json'], cliEnv);
-    expect(snap2.code).toBe(0);
-    const snap3 = await execCli(['backup', 'run-cron', '--json'], cliEnv);
-    expect(snap3.code).toBe(0);
-    const snap3Json = JSON.parse(snap3.stdout) as { key: string; prunedKeys: string[]; fileCount: number };
-    expect(snap3Json.prunedKeys.length).toBeGreaterThanOrEqual(1);
-    expect(snap3Json.fileCount).toBeGreaterThanOrEqual(4); // 2 sqlite + payloads + local media
+    // 2. Create 3 snapshots (2 via live BackupService + 1 via offline snapshot) and verify retention keeps 2
+    const backupService = server1.backupService!;
+    await backupService.createSnapshot({});
+    await backupService.createSnapshot({});
+    const snap3 = await createOfflineEncryptedSnapshot({
+      dataDir: dataDir1,
+      backupConfig,
+      prune: true,
+    });
+    expect(snap3.prunedKeys.length).toBeGreaterThanOrEqual(1);
+    expect(snap3.fileCount).toBeGreaterThanOrEqual(4); // 2 sqlite + payloads + local media
 
-    const listRes = await execCli(['backup', 'list', '--json'], cliEnv);
-    expect(listRes.code).toBe(0);
-    const listed = (JSON.parse(listRes.stdout) as { backups: Array<{ key: string }> }).backups;
+    const listed = await backupService.listSnapshots();
     expect(listed).toHaveLength(2);
     const latestKey = listed[0]!.key;
 
-    // 3. Verify snapshot checksums via live Admin API
-    const verifyRes = await execCli(['backup', 'verify', latestKey, '--json'], cliEnv);
-    expect(verifyRes.code).toBe(0);
-    const verified = JSON.parse(verifyRes.stdout) as {
-      key: string;
-      keyId: string;
-      includesLocalMedia: boolean;
-    };
+    // 3. Verify snapshot checksums via BackupService
+    const verified = await backupService.verifySnapshot(latestKey);
     expect(verified.key).toBe(latestKey);
     expect(verified.keyId).toBe('backup-v1');
     expect(verified.includesLocalMedia).toBe(true);
@@ -327,24 +287,25 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     await fs.writeFile(path.join(restoredDir, 'control-plane.sqlite-wal'), 'stale-wal-garbage');
     await fs.writeFile(path.join(restoredDir, 'willow.sqlite-wal'), 'stale-willow-wal');
 
-    // Without --force, restore refuses to overwrite existing databases
-    const refusedRestore = await execCli(
-      ['backup', 'restore', latestKey, '--target', restoredDir],
-      cliEnv,
-    );
-    expect(refusedRestore.code).toBe(1);
-    expect(refusedRestore.stderr).toContain('--force');
+    const backupStorage = new LocalDiskBackupStorageAdapter(backupDir);
+    const encryptedBytes = (await backupStorage.getBackup(latestKey))!;
 
-    // With --force, restore succeeds and clears stale WAL sidecars
-    const restoreRes = await execCli(
-      ['backup', 'restore', latestKey, '--target', restoredDir, '--force', '--json'],
-      cliEnv,
-    );
-    expect(restoreRes.code).toBe(0);
-    const restoredMeta = JSON.parse(restoreRes.stdout) as {
-      restoredFileCount: number;
-      manifest: { files: Array<{ relativePath: string }> };
-    };
+    // Without force, restore refuses to overwrite existing databases
+    await expect(
+      restoreEncryptedSnapshot({
+        encryptedBytes,
+        encryptionKey: backupKey,
+        targetDataDir: restoredDir,
+      }),
+    ).rejects.toThrow(/--force|force/i);
+
+    // With force, restore succeeds and clears stale WAL sidecars
+    const restoredMeta = await restoreEncryptedSnapshot({
+      encryptedBytes,
+      encryptionKey: backupKey,
+      targetDataDir: restoredDir,
+      force: true,
+    });
     expect(restoredMeta.restoredFileCount).toBeGreaterThanOrEqual(4);
     expect(
       restoredMeta.manifest.files.some((f) => f.relativePath.includes('.dev-vault-kek')),
@@ -355,7 +316,6 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     await expect(fs.stat(path.join(restoredDir, 'willow.sqlite-wal'))).rejects.toThrow();
 
     // 6. Boot fresh Server #2 strictly from restoredDir
-    const admin2 = createAdminPlugin();
     const server2 = await createMolecularServer({
       config: {
         host: '127.0.0.1',
@@ -366,54 +326,30 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
         vaultKek,
         allowDevHostHeader: true,
         botChallenge: { mode: 'none', powDifficulty: 0 },
-        admin: {
-          host: '127.0.0.1',
-          port: 0,
-          token: ADMIN_TOKEN,
-          sessionTtlSeconds: 3600,
-        },
       },
       mailer: new MemoryMailer(),
       pushSender: new MemoryPushSender(),
       objectStorage: new LocalDiskObjectStorageAdapter(path.join(restoredDir, 'media')),
-      plugins: [createStorefrontPlugin(), admin2.plugin],
     });
 
     const baseUrl2 = await server2.start();
     server2.config.publicBaseUrl = baseUrl2;
     activeServers.push(server2);
 
-    // 7. Verify restored pathed Free storefront, stats, media file, and Drop-Box booking recovery
-    const storefrontRes = await fetch(`${baseUrl2}/@${reg1.subdomain}`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-    });
-    expect(storefrontRes.status).toBe(200);
-    const html = await storefrontRes.text();
-    expect(html).toContain('Restore Cafe');
-    expect(html).toContain('Espresso Tasting');
-
+    // 7. Verify restored public site.json discovery, stats, media file, and Drop-Box booking recovery
     const siteJsonRes = await fetch(`${baseUrl2}/@${reg1.subdomain}/site.json`, {
       headers: { 'x-molecular-host': 'sites.localhost' },
     });
     expect(siteJsonRes.status).toBe(200);
     const restoredSite = (await siteJsonRes.json()) as SiteDocument;
     expect(restoredSite.spaceDid).toBe(spaceKey.did);
+    expect(restoredSite.profile.name).toBe('Restore Cafe');
 
-    const stats2 = await execCli(['stats', '--json'], {
-      MOLECULAR_ADMIN_URL: admin2.adminAddress!,
-      MOLECULAR_ADMIN_TOKEN: ADMIN_TOKEN,
-    });
-    expect(stats2.code).toBe(0);
-    const stats2Json = JSON.parse(stats2.stdout) as {
-      totalAccounts: number;
-      activeSpaces: number;
-      pendingDropBoxItems: number;
-      mediaAssetCount: number;
-    };
-    expect(stats2Json.totalAccounts).toBe(1);
-    expect(stats2Json.activeSpaces).toBe(1);
-    expect(stats2Json.pendingDropBoxItems).toBe(1);
-    expect(stats2Json.mediaAssetCount).toBe(1);
+    const stats2 = server2.controlDb.getServerStats();
+    expect(stats2.totalAccounts).toBe(1);
+    expect(stats2.activeSpaces).toBe(1);
+    expect(stats2.pendingDropBoxItems).toBe(1);
+    expect(stats2.mediaAssetCount).toBe(1);
 
     // Re-authenticate on Server #2 with original sovereign mnemonic and decrypt buffered booking
     const http2 = new ShimHttpClient({ baseUrl: baseUrl2 });

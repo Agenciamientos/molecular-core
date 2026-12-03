@@ -34,7 +34,6 @@ import {
 import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createAdminPlugin } from '../src/admin/index.js';
 import {
   createMolecularServer,
   MemoryMailer,
@@ -42,7 +41,6 @@ import {
   MemoryPushSender,
   type MolecularServerInstance,
 } from '../src/index.js';
-import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 const activeServers: MolecularServerInstance[] = [];
 const tempDirs: string[] = [];
@@ -60,7 +58,6 @@ async function startTestServer(overrides?: {
   const pushSender = new MemoryPushSender();
   const objectStorage = new MemoryObjectStorageAdapter();
 
-  const admin = createAdminPlugin();
   const server = await createMolecularServer({
     config: {
       host: '127.0.0.1',
@@ -79,7 +76,6 @@ async function startTestServer(overrides?: {
     mailer,
     pushSender,
     objectStorage,
-    plugins: [createStorefrontPlugin(), admin.plugin],
   });
 
   const baseUrl = await server.start();
@@ -87,7 +83,7 @@ async function startTestServer(overrides?: {
   server.config.publicBaseUrl = baseUrl;
   activeServers.push(server);
 
-  return { server, adminService: admin.adminService!, baseUrl, mailer, pushSender, objectStorage };
+  return { server, baseUrl, mailer, pushSender, objectStorage };
 }
 
 afterEach(async () => {
@@ -135,7 +131,7 @@ async function createSampleSpace() {
 
 describe('Single-VPS Helper Server + Client Shims E2E', () => {
   it('authenticates sovereign keys, blind-seeds over WebSocket, renders subdomain site.json with strict isolation, and recovers on a fresh device', async () => {
-    const { server, adminService, baseUrl } = await startTestServer();
+    const { server, baseUrl } = await startTestServer();
     const httpClient = new ShimHttpClient({ baseUrl });
     const identity = new SovereignIdentityShim({ httpClient });
     await identity.unlock();
@@ -177,10 +173,8 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     // Upgrade account to Starter so it can claim a clean vanity subdomain without the 3-letter free suffix
     const accounts = server.controlDb.listAccounts();
     expect(accounts).toHaveLength(1);
-    adminService.updateAccountPlan(accounts[0]!.id, {
+    server.controlDb.updateAccountLimits(accounts[0]!.id, {
       planTier: 'starter',
-      reason: 'test-upgrade',
-      actor: 'test',
     });
 
     // Register space + claim clean vanity subdomain
@@ -196,34 +190,24 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     await store.sync(transport);
     await relay.disconnect();
 
-    // 1. Subdomain HTTP gateway renders validated site.json with JSON-LD & strict CSP
-    const storefrontRes = await fetch(`${baseUrl}/`, {
+    // 1. Subdomain HTTP discovery gateway serves validated site.json and isolates private entries
+    const siteJsonRes = await fetch(`${baseUrl}/site.json`, {
       headers: { 'x-molecular-host': 'clinicaperez.sites.localhost' },
     });
-    expect(storefrontRes.status).toBe(200);
-    expect(storefrontRes.headers.get('content-security-policy')).toContain("default-src 'none'");
-    const html = await storefrontRes.text();
-    expect(html).toContain('Clínica Dental Pérez');
-    expect(html).toContain('application/ld+json');
-    expect(html).toContain('LocalBusiness');
-    expect(html).toContain('/assets/storefront-dropbox.js');
-    expect(html).not.toContain('Owner Eyes Only');
+    expect(siteJsonRes.status).toBe(200);
+    const siteJsonText = await siteJsonRes.text();
+    expect(siteJsonText).toContain('Clínica Dental Pérez');
+    expect(siteJsonText).not.toContain('Owner Eyes Only');
 
-    // 1a. Paid Starter space pathed URL 301-redirects cleanly to its dedicated subdomain
-    const redirectRes = await fetch(`${baseUrl}/@clinicaperez`, {
+    // 1a. Paid Starter space pathed handle-proof URL 301-redirects cleanly to its dedicated subdomain
+    const redirectRes = await fetch(`${baseUrl}/@clinicaperez/handle-proof.json`, {
       headers: { 'x-molecular-host': 'sites.localhost' },
       redirect: 'manual',
     });
     expect(redirectRes.status).toBe(301);
-    expect(redirectRes.headers.get('location')).toBe('http://clinicaperez.sites.localhost/');
-
-    // 1b. Static WebView Drop-Box client script is served cleanly
-    const scriptRes = await fetch(`${baseUrl}/assets/storefront-dropbox.js`, {
-      headers: { 'x-molecular-host': 'clinicaperez.sites.localhost' },
-    });
-    expect(scriptRes.status).toBe(200);
-    expect(scriptRes.headers.get('content-type')).toContain('application/javascript');
-    expect((await scriptRes.text()).length).toBeGreaterThan(1000);
+    expect(redirectRes.headers.get('location')).toBe(
+      'http://clinicaperez.sites.localhost/.well-known/handle-proof.json',
+    );
 
     // 2. Two-domain isolation: core API endpoints must NOT be accessible on storefront host
     const isolatedApiRes = await fetch(`${baseUrl}/api/v1/account/quota`, {
@@ -501,7 +485,7 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
   });
 
   it('renders public FeedApp announcements on storefront while isolating private notes, and delivers Space-to-Space InboxApp mail', async () => {
-    const { baseUrl } = await startTestServer({ powDifficulty: 8 });
+    const { server, baseUrl } = await startTestServer({ powDifficulty: 8 });
     const httpClient = new ShimHttpClient({ baseUrl });
     const identity = new SovereignIdentityShim({ httpClient });
     await identity.unlock();
@@ -605,104 +589,28 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     await relay.disconnect();
 
     // Free tier must NOT be served on a dedicated subdomain (paid Starter/Pro only)
-    const blockedSubdomainRes = await fetch(`${baseUrl}/`, {
+    const blockedSubdomainRes = await fetch(`${baseUrl}/site.json`, {
       headers: { 'x-molecular-host': `${freeHandle}.sites.localhost` },
     });
     expect(blockedSubdomainRes.status).toBe(404);
 
-    // Free tier IS served on pathed storefront host (sites.localhost/@<handle>)
-    const storefrontRes = await fetch(`${baseUrl}/@${freeHandle}`, {
+    // Free tier IS served on pathed discovery host (sites.localhost/@<handle>/site.json)
+    const siteJsonRes = await fetch(`${baseUrl}/@${freeHandle}/site.json`, {
       headers: { 'x-molecular-host': 'sites.localhost' },
     });
-    expect(storefrontRes.status).toBe(200);
-    const html = await storefrontRes.text();
+    expect(siteJsonRes.status).toBe(200);
+    const siteJsonBody = await siteJsonRes.text();
+    expect(siteJsonBody).toContain('First-Visit Welcome Offer');
+    expect(siteJsonBody).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
 
-    expect(html).toContain('color-scheme: light;');
-    expect(html).not.toContain('prefers-color-scheme: dark');
-    expect(html).toContain('id="action-panel"');
-    expect(html).toContain('data-open-tab="booking"');
-    expect(html).toContain('data-open-tab="contact"');
-    expect(html).toContain('data-book-service="svc-cut"');
-    expect(html).toContain('<strong>independent</strong>');
-    expect(html).toContain('First-Visit Welcome Offer');
-    expect(html).toContain('15% OFF');
-    expect(html).toContain('<strong>FIRST15</strong>');
-    expect(html).toContain('Photo Gallery');
-    expect(html).toContain('Morning light by the chair');
-    expect(html).toContain('id="molecular-lightbox"');
-    expect(html).toContain('class="top-nav"');
-    expect(html).toContain(`href="/@${freeHandle}/posts/tag/promo"`);
-    expect(html).toContain('id="collection-promo"');
-    expect(html).toContain('Seasonal Offers');
-    expect(html).toContain('<strong>monthly</strong>');
-    expect(html).toContain('Updates &amp; Announcements');
-    expect(html).toContain('Saturday Openings');
-    expect(html).toContain('https://cdn.sites.localhost/demo/post1.webp');
-    expect(html).not.toContain('<script>alert(1)</script>');
-    expect(html).not.toContain('javascript:alert(1)');
-    expect(html).toContain('#hours');
-    expect(html).toContain('#promo');
-    expect(html).not.toContain('Internal reply that should stay off the storefront top-level feed');
-    expect(html).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
-
-    // Dedicated pathed storefront Blog routes (/@<handle>/posts and /@<handle>/posts/:postId)
-    const blogIndexRes = await fetch(`${baseUrl}/@${freeHandle}/posts`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-    });
-    expect(blogIndexRes.status).toBe(200);
-    expect(blogIndexRes.headers.get('content-security-policy')).toContain("default-src 'none'");
-    const blogIndexHtml = await blogIndexRes.text();
-    expect(blogIndexHtml).toContain('Blog &amp; Updates');
-    expect(blogIndexHtml).toContain('Saturday Openings');
-    expect(blogIndexHtml).toContain('<strong>Saturday</strong>');
-    expect(blogIndexHtml).not.toContain('<script>alert(1)</script>');
-
-    const blogPostRes = await fetch(
-      `${baseUrl}/@${freeHandle}/posts/${encodeURIComponent(announcement.id)}`,
-      {
-        headers: { 'x-molecular-host': 'sites.localhost' },
-      },
+    // Public feed entries are synced cleanly while private notes remain isolated
+    const publicFeedEntries = await server.spaceStoreManager.listPublicEntries(
+      spaceKey.did,
+      '/apps/feed',
     );
-    expect(blogPostRes.status).toBe(200);
-    expect(blogPostRes.headers.get('content-security-policy')).toContain("default-src 'none'");
-    const blogPostHtml = await blogPostRes.text();
-    expect(blogPostHtml).toMatch(/<h1[^>]*>Saturday Openings<\/h1>/);
-    expect(blogPostHtml).toContain('<strong>Saturday</strong>');
-    expect(blogPostHtml).toContain('https://cdn.sites.localhost/demo/post1.webp');
-    expect(blogPostHtml).not.toContain('<script>alert(1)</script>');
-
-    // Tag-driven Post Collection page (/@<handle>/posts/tag/:tag)
-    const tagCollectionRes = await fetch(`${baseUrl}/@${freeHandle}/posts/tag/promo`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-    });
-    expect(tagCollectionRes.status).toBe(200);
-    expect(tagCollectionRes.headers.get('content-security-policy')).toContain("default-src 'none'");
-    const tagCollectionHtml = await tagCollectionRes.text();
-    expect(tagCollectionHtml).toContain('Seasonal Offers');
-    expect(tagCollectionHtml).toContain('<strong>monthly</strong>');
-    expect(tagCollectionHtml).toContain('Saturday Openings');
-    expect(tagCollectionHtml).toContain('aria-current="page"');
-
-    const invalidTagRes = await fetch(`${baseUrl}/@${freeHandle}/posts/tag/BAD!TAG`, {
-      headers: { 'x-molecular-host': 'sites.localhost' },
-    });
-    expect(invalidTagRes.status).toBe(404);
-
-    // Replies and invalid post IDs must return 404
-    const replyRes = await fetch(
-      `${baseUrl}/@${freeHandle}/posts/${encodeURIComponent(replyPost.id)}`,
-      {
-        headers: { 'x-molecular-host': 'sites.localhost' },
-      },
-    );
-    expect(replyRes.status).toBe(404);
-    const traversalRes = await fetch(
-      `${baseUrl}/@${freeHandle}/posts/..%2Fstorefront%2Fsite.json`,
-      {
-        headers: { 'x-molecular-host': 'sites.localhost' },
-      },
-    );
-    expect(traversalRes.status).toBe(404);
+    const publicFeedText = publicFeedEntries.map((e) => bytesToUtf8(e.bytes)).join('\n');
+    expect(publicFeedText).toContain('Saturday Openings');
+    expect(publicFeedText).not.toContain('CONFIDENTIAL_PRIVATE_NOTE_NEVER_PUBLIC');
 
     // Space-to-Space encrypted mail round-trip via InboxApp.composeEnvelope + PoW + Drop-Box
     const peerSpace = await createSampleSpace();
