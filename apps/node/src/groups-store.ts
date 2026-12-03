@@ -39,6 +39,8 @@ export const JoinedGroupCredentialSchema = z.object({
   /** Optional dedicated keypair (used for 1-click invites; defaults to node device keys). */
   actorSignPrivateKey: z.string().min(1).optional(),
   actorX25519PrivateKey: z.string().min(1).optional(),
+  /** Optional pre-join historical epoch keys (`epochId -> base64url(32-byte key)`). */
+  historicalEpochKeys: z.record(z.string(), z.string().min(1)).optional(),
   joinedAt: z.string().datetime(),
 });
 export type JoinedGroupCredential = z.infer<typeof JoinedGroupCredentialSchema>;
@@ -54,6 +56,7 @@ export interface ResolvedGroupActor {
   capability: CapabilityToken;
   actorSign: Ed25519KeyPair;
   actorX25519: X25519KeyPair;
+  historicalEpochKeys?: Record<number, Uint8Array>;
 }
 
 export function getGroupsKeystorePath(dataDir: string): string {
@@ -152,11 +155,28 @@ export function resolveGroupActorKeys(
     );
   }
 
+  let historicalEpochKeys: Record<number, Uint8Array> | undefined;
+  if (credential.historicalEpochKeys) {
+    const decoded: Record<number, Uint8Array> = {};
+    for (const [epochIdStr, encodedKey] of Object.entries(credential.historicalEpochKeys)) {
+      const parsedId = Number(epochIdStr);
+      if (!Number.isInteger(parsedId) || parsedId < 1) continue;
+      const raw = fromBase64Url(encodedKey);
+      if (raw.length === 32) {
+        decoded[parsedId] = raw;
+      }
+    }
+    if (Object.keys(decoded).length > 0) {
+      historicalEpochKeys = decoded;
+    }
+  }
+
   return {
     credential,
     capability: credential.capability,
     actorSign,
     actorX25519,
+    ...(historicalEpochKeys ? { historicalEpochKeys } : {}),
   };
 }
 
@@ -253,6 +273,9 @@ export async function joinGroupFromInviteInput(
           label: res.approval.label,
           role: res.approval.role,
           capability: res.approval.capability,
+          ...(res.approval.historicalEpochKeys
+            ? { historicalEpochKeys: res.approval.historicalEpochKeys }
+            : {}),
           joinedAt: new Date().toISOString(),
         });
       }
@@ -285,6 +308,9 @@ export async function joinGroupFromInviteInput(
       capability: bundle.capability,
       actorSignPrivateKey: bundle.inviteSignPrivateKey,
       actorX25519PrivateKey: bundle.inviteX25519PrivateKey,
+      ...(bundle.historicalEpochKeys
+        ? { historicalEpochKeys: bundle.historicalEpochKeys }
+        : {}),
       joinedAt: new Date().toISOString(),
     });
   }
@@ -311,6 +337,9 @@ export async function joinGroupFromInviteInput(
     label: invite.label,
     role: invite.role,
     capability: invite.capability,
+    ...(invite.historicalEpochKeys
+      ? { historicalEpochKeys: invite.historicalEpochKeys }
+      : {}),
     joinedAt: new Date().toISOString(),
   });
 }

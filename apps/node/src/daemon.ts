@@ -370,6 +370,9 @@ export class MolecularNodeDaemon {
           actorSign: resolved.actorSign,
           actorX25519: resolved.actorX25519,
           deviceLabel: this.identity.deviceLabel,
+          ...(resolved.historicalEpochKeys
+            ? { historicalEpochKeys: resolved.historicalEpochKeys }
+            : {}),
           capability: resolved.capability,
           filesQuotaBytes: groupCfg.quotas.filesBytes,
           docsQuotaBytes: groupCfg.quotas.docsBytes,

@@ -52,6 +52,8 @@ export const SpaceMemberInviteSchema = z.object({
   label: z.string().min(1).max(120),
   role: SpaceRoleSchema,
   capability: CapabilityTokenSchema,
+  /** Optional historical epoch keys (`epochId -> base64url(32-byte key)`) for reading pre-join records. */
+  historicalEpochKeys: z.record(z.string(), z.string().min(1)).optional(),
   issuedAt: z.string().datetime(),
 });
 export type SpaceMemberInvite = z.infer<typeof SpaceMemberInviteSchema>;
@@ -63,6 +65,8 @@ export const OneClickSpaceInviteBundleSchema = z.object({
   capability: CapabilityTokenSchema,
   inviteSignPrivateKey: z.string().min(1),
   inviteX25519PrivateKey: z.string().min(1),
+  /** Optional historical epoch keys (`epochId -> base64url(32-byte key)`) for reading pre-join records. */
+  historicalEpochKeys: z.record(z.string(), z.string().min(1)).optional(),
   issuedAt: z.string().datetime(),
 });
 export type OneClickSpaceInviteBundle = z.infer<typeof OneClickSpaceInviteBundleSchema>;
@@ -97,6 +101,8 @@ export const GroupJoinApprovalBodySchema = z.object({
   label: z.string().min(1).max(120),
   role: SpaceRoleSchema,
   capability: CapabilityTokenSchema,
+  /** Optional historical epoch keys (`epochId -> base64url(32-byte key)`) for reading pre-join records. */
+  historicalEpochKeys: z.record(z.string(), z.string().min(1)).optional(),
   approvedAt: z.string().datetime(),
 });
 export type GroupJoinApprovalBody = z.infer<typeof GroupJoinApprovalBodySchema>;

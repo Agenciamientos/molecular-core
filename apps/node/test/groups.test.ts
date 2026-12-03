@@ -611,4 +611,184 @@ describe('Group Space Sync & Invites', () => {
     ).toBe(0);
     expect(await loadJoinedGroups(dataDir)).toHaveLength(0);
   });
+
+  it('skips pre-join undecryptable Group epochs cleanly and decrypts them when historicalEpochKeys are handed off', async () => {
+    const habSpace = generateEd25519KeyPair();
+    const grpSpace = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX = generateX25519KeyPair();
+    const deviceSign = generateEd25519KeyPair();
+    const deviceX25519 = generateX25519KeyPair();
+    const billing = generateEd25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    // Habitat store
+    const habStore = new WillowSpaceStore({ spaceDid: habSpace.did, defaultSigner: steward });
+    const habClient = await SpaceClient.createSpace({
+      store: habStore,
+      spaceKeyPair: habSpace,
+      initialSteward: steward,
+      initialStewardX25519: stewardX,
+      dropboxKeyPair: dropbox,
+    });
+    const habAuth = await habClient.authorizeDevice({
+      deviceDid: deviceSign.did,
+      deviceX25519PublicKey: deviceX25519.publicKey,
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX.publicKey }],
+    });
+
+    // Group store: create epoch 1 doc BEFORE adding the node
+    const grpStore = new WillowSpaceStore({ spaceDid: grpSpace.did, defaultSigner: steward });
+    const grpClient = await SpaceClient.createSpace({
+      store: grpStore,
+      spaceKeyPair: grpSpace,
+      initialSteward: steward,
+      initialStewardX25519: stewardX,
+      dropboxKeyPair: generateX25519KeyPair(),
+    });
+    const grpDocs = new DocsApp({ space: grpClient, appId: DEFAULT_DOCS_APP_ID });
+    await grpDocs.createDoc({ title: 'Epoch 1 Archive', body: '# Pre-join content' });
+
+    // Add node at epoch 2, then write epoch 2 doc
+    await grpClient.addMember({
+      targetDid: deviceSign.did,
+      targetX25519PublicKey: deviceX25519.publicKey,
+      role: 'member',
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX.publicKey }],
+    });
+    await grpDocs.createDoc({ title: 'Epoch 2 Update', body: '# Post-join content' });
+
+    const grpCap = issueCapabilityToken({
+      spaceDid: grpSpace.did,
+      issuer: steward,
+      audienceDid: deviceSign.did,
+      caps: buildGroupMemberCapabilities({ memberDid: deviceSign.did, preset: 'contributor' }),
+    });
+
+    // Case A: Join WITHOUT historicalEpochKeys — daemon must start cleanly, create folder, and sync epoch 2 doc
+    const dataDirA = await makeTempDir();
+    const syncRootA = path.join(dataDirA, 'Molecular');
+    const [habTxA1, habTxA2] = createPairedSyncTransports();
+    const unsubHabA = habTxA1.onFrame(async () => {
+      await habTxA1.send(await habStore.exportArchive());
+    });
+    const [grpTxA1, grpTxA2] = createPairedSyncTransports();
+    const unsubGrpA = grpTxA1.onFrame(async () => {
+      await grpTxA1.send(await grpStore.exportArchive());
+    });
+
+    const daemonA = new MolecularNodeDaemon({
+      dataDir: dataDirA,
+      config: createDefaultNodeConfig(syncRootA),
+      identity: {
+        serverUrl: 'https://app.molpub.online',
+        appBaseUrl: 'https://app.molpub.online',
+        deviceLabel: 'Node A',
+        spaceDid: habSpace.did,
+        stewardDid: steward.did,
+        subdomain: 'alice',
+        quotaBytes: 1024 * 1024,
+        deviceSign,
+        deviceX25519,
+        billingAuthKey: billing,
+        rootManifestEncryptionKey: randomBytes(32),
+        historicalEpochKeys: habAuth.historicalEpochKeys,
+      },
+      joinedGroups: [
+        {
+          spaceDid: grpSpace.did,
+          label: 'Legacy Group',
+          role: 'member',
+          capability: grpCap,
+          joinedAt: new Date().toISOString(),
+        },
+      ],
+      syncTransportOverride: habTxA2,
+      groupTransportOverrides: {
+        [grpSpace.did]: { syncTransport: grpTxA2 },
+      },
+      enableWebRtc: false,
+      syncIntervalMs: 0,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await daemonA.start();
+    await flushTicks();
+
+    const docsDirA = path.join(syncRootA, 'groups', 'legacy-group', 'docs');
+    const filesA = await fs.readdir(docsDirA);
+    expect(filesA).toEqual(['Epoch 2 Update.md']);
+    await daemonA.stop();
+    unsubHabA();
+    unsubGrpA();
+
+    // Case B: Join WITH historicalEpochKeys exported by Steward — both epoch 1 and epoch 2 docs materialize
+    const unlocked = await grpClient.exportUnlockedEpochKeys();
+    const encodedHistory: Record<string, string> = {};
+    for (const [epochIdStr, keyBytes] of Object.entries(unlocked)) {
+      encodedHistory[epochIdStr] = toBase64Url(keyBytes);
+    }
+
+    const dataDirB = await makeTempDir();
+    const syncRootB = path.join(dataDirB, 'Molecular');
+    const [habTxB1, habTxB2] = createPairedSyncTransports();
+    const unsubHabB = habTxB1.onFrame(async () => {
+      await habTxB1.send(await habStore.exportArchive());
+    });
+    const [grpTxB1, grpTxB2] = createPairedSyncTransports();
+    const unsubGrpB = grpTxB1.onFrame(async () => {
+      await grpTxB1.send(await grpStore.exportArchive());
+    });
+
+    const daemonB = new MolecularNodeDaemon({
+      dataDir: dataDirB,
+      config: createDefaultNodeConfig(syncRootB),
+      identity: {
+        serverUrl: 'https://app.molpub.online',
+        appBaseUrl: 'https://app.molpub.online',
+        deviceLabel: 'Node B',
+        spaceDid: habSpace.did,
+        stewardDid: steward.did,
+        subdomain: 'alice',
+        quotaBytes: 1024 * 1024,
+        deviceSign,
+        deviceX25519,
+        billingAuthKey: billing,
+        rootManifestEncryptionKey: randomBytes(32),
+        historicalEpochKeys: habAuth.historicalEpochKeys,
+      },
+      joinedGroups: [
+        {
+          spaceDid: grpSpace.did,
+          label: 'Legacy Group',
+          role: 'member',
+          capability: grpCap,
+          historicalEpochKeys: encodedHistory,
+          joinedAt: new Date().toISOString(),
+        },
+      ],
+      syncTransportOverride: habTxB2,
+      groupTransportOverrides: {
+        [grpSpace.did]: { syncTransport: grpTxB2 },
+      },
+      enableWebRtc: false,
+      syncIntervalMs: 0,
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await daemonB.start();
+    await flushTicks();
+
+    const docsDirB = path.join(syncRootB, 'groups', 'legacy-group', 'docs');
+    const filesB = (await fs.readdir(docsDirB)).sort();
+    expect(filesB).toEqual(['Epoch 1 Archive.md', 'Epoch 2 Update.md']);
+    expect(await fs.readFile(path.join(docsDirB, 'Epoch 1 Archive.md'), 'utf8')).toBe(
+      '# Pre-join content',
+    );
+    await daemonB.stop();
+    unsubHabB();
+    unsubGrpB();
+    await habStore.close();
+    await grpStore.close();
+  });
 });

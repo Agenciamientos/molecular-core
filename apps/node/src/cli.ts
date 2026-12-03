@@ -206,7 +206,7 @@ async function resolveTargetSpaceSpec(
     spaceDid,
     actorSign: resolved.actorSign,
     actorX25519: resolved.actorX25519,
-    historicalEpochKeys: undefined,
+    historicalEpochKeys: resolved.historicalEpochKeys,
     filesFolderPath: groupCfg.folders.files.path,
     filesSyncMode: groupCfg.folders.files.syncMode,
     filesQuotaBytes: groupCfg.quotas.filesBytes,
