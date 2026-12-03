@@ -1,6 +1,37 @@
-import { getServerTranslator } from '@molecular/i18n/server';
-
 import type { MagicLinkMessage, Mailer } from './service.js';
+
+type MailLocale = 'en' | 'es';
+
+function resolveMailLocale(input?: string): MailLocale {
+  return input?.trim().toLowerCase().startsWith('es') ? 'es' : 'en';
+}
+
+const MAGIC_LINK_STRINGS = {
+  en: {
+    subject: 'Your Molecular Habitat sign-in link',
+    heading: 'Sign in to Molecular Habitat',
+    introText: 'Your Molecular Habitat sign-in link:',
+    introHtml: (expiresAt: string) =>
+      `Click the button below to unlock your local-first workspace. This one-time link expires at ${expiresAt}.`,
+    ctaButton: 'Unlock Habitat',
+    manualTokenLabel: 'Or paste this one-time token:',
+    manualTokenText: (token: string) => `Or paste this one-time token manually: ${token}`,
+    expiryFooterText: (expiresAt: string) =>
+      `This link expires at ${expiresAt}. If you did not request it, you can ignore this email.`,
+  },
+  es: {
+    subject: 'Tu enlace de acceso a Molecular Habitat',
+    heading: 'Inicia sesión en Molecular Habitat',
+    introText: 'Tu enlace de acceso a Molecular Habitat:',
+    introHtml: (expiresAt: string) =>
+      `Haz clic en el botón de abajo para abrir tu espacio local-first. Este enlace de un solo uso vence a las ${expiresAt}.`,
+    ctaButton: 'Abrir Espacio',
+    manualTokenLabel: 'O pega este código de un solo uso:',
+    manualTokenText: (token: string) => `O pega manualmente este código de un solo uso: ${token}`,
+    expiryFooterText: (expiresAt: string) =>
+      `Este enlace vence a las ${expiresAt}. Si no lo solicitaste, puedes ignorar este correo.`,
+  },
+} as const;
 
 export interface ResendMailerOptions {
   apiKey: string;
@@ -36,28 +67,23 @@ export class ResendMailer implements Mailer {
   }
 
   public async sendMagicLink(message: MagicLinkMessage): Promise<void> {
-    const tr = getServerTranslator(message.locale);
+    const locale = resolveMailLocale(message.locale);
+    const copy = MAGIC_LINK_STRINGS[locale];
     const link = `${this.appBaseUrl}/onboarding?email=${encodeURIComponent(message.email)}&token=${encodeURIComponent(message.magicToken)}`;
 
-    const subject = tr.t('notifications.magicLinkEmail.subject');
-    const heading = tr.t('notifications.magicLinkEmail.heading');
-    const introText = tr.t('notifications.magicLinkEmail.introText');
-    const introHtml = tr.t('notifications.magicLinkEmail.introHtml', {
-      expiresAt: message.expiresAt,
-    });
-    const ctaButton = tr.t('notifications.magicLinkEmail.ctaButton');
-    const manualTokenLabel = tr.t('notifications.magicLinkEmail.manualTokenLabel');
-    const manualTokenText = tr.t('notifications.magicLinkEmail.manualTokenText', {
-      token: message.magicToken,
-    });
-    const expiryFooterText = tr.t('notifications.magicLinkEmail.expiryFooterText', {
-      expiresAt: message.expiresAt,
-    });
+    const subject = copy.subject;
+    const heading = copy.heading;
+    const introText = copy.introText;
+    const introHtml = copy.introHtml(message.expiresAt);
+    const ctaButton = copy.ctaButton;
+    const manualTokenLabel = copy.manualTokenLabel;
+    const manualTokenText = copy.manualTokenText(message.magicToken);
+    const expiryFooterText = copy.expiryFooterText(message.expiresAt);
 
     const text = [introText, '', link, '', manualTokenText, '', expiryFooterText].join('\n');
 
     const html = `<!doctype html>
-<html lang="${escapeEmailHtml(tr.locale)}">
+<html lang="${escapeEmailHtml(locale)}">
 <body style="font-family:system-ui,-apple-system,sans-serif;background:#f8f8f5;color:#18181b;padding:24px;">
   <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e4e4de;border-radius:12px;padding:24px;">
     <h1 style="margin:0 0 12px;font-size:20px;">${escapeEmailHtml(heading)}</h1>

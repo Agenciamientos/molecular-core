@@ -14,7 +14,6 @@ Molecular is designed as an **open foundation for sovereign, multi-use-case loca
 | [`packages/protocol`](packages/protocol) | Framework- and engine-agnostic P2P primitives: Ed25519/X25519 DIDs, Personas, Spaces, UCAN capabilities, HPKE Drop-Box envelopes, handle lease proofs, and storefront/site schemas. |
 | [`packages/core`](packages/core) | Local-first client engine (`WillowSpaceStore`, `SpaceClient`, IndexedDB and Node storage drivers). |
 | [`packages/shims`](packages/shims) | Removable Web2 helper adapters (WebSocket blind-seeding relay, WebRTC P2P transport, device pairing, custodial/sovereign identity, Drop-Box HTTP client, media broker, app delegation). |
-| [`packages/i18n`](packages/i18n) | Zero-dependency, type-safe internationalization engine and locale catalogs (EN/ES). |
 | [`packages/app-inbox`](packages/app-inbox) | Encrypted asynchronous mail & inbox app primitive (HPKE Drop-Box + private threads). |
 | [`packages/app-feed`](packages/app-feed) | Group chat and public announcement feed app primitive. |
 | [`packages/app-files`](packages/app-files) | Permissioned P2P file repository (Willow index + OPFS/filesystem storage + WebRTC chunked transfer). |

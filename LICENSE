@@ -10,7 +10,7 @@ Licensing by workspace:
    (at your option) any later version (AGPL-3.0-or-later).
    Canonical text: https://www.gnu.org/licenses/agpl-3.0.txt
 
-2. Protocol, Core Engine, Shims, i18n, App Primitives, and Starter App
+2. Protocol, Core Engine, Shims, App Primitives, and Starter App
    (`packages/*`, `apps/starter-app`):
    SPDX-License-Identifier: LGPL-3.0-or-later
 

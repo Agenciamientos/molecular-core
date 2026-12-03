@@ -1,4 +1,3 @@
-import { getServerTranslator } from '@molecular/i18n/server';
 import { bytesToUtf8, type SiteDocument, SiteDocumentSchema } from '@molecular/protocol';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
@@ -192,12 +191,14 @@ export async function loadValidatedSiteByHandle(
   | { error: string }
 > {
   const { controlDb, spaceStoreManager } = deps;
-  const tr = getServerTranslator(localeInput);
+  const isEs = localeInput?.trim().toLowerCase().startsWith('es') ?? false;
   const normalized = handle.toLowerCase();
   const resolved = resolveSpaceRecordByHandleOrAlias(normalized, controlDb);
   if (!resolved) {
     return {
-      error: tr.t('publicSite.notFound.noActiveStorefront', { handle: normalized }),
+      error: isEs
+        ? `No se encontró ninguna página activa para "${normalized}".`
+        : `No active storefront found for "${normalized}".`,
     };
   }
 
@@ -206,12 +207,20 @@ export async function loadValidatedSiteByHandle(
     '/apps/storefront/site.json',
   );
   if (!entry) {
-    return { error: tr.t('publicSite.notFound.unpublishedSite') };
+    return {
+      error: isEs
+        ? 'Esta página aún no ha publicado su site.json.'
+        : 'Storefront has not published site.json yet.',
+    };
   }
 
   const parsed = SiteDocumentSchema.safeParse(JSON.parse(bytesToUtf8(entry.bytes)));
   if (!parsed.success || parsed.data.spaceDid !== resolved.space.space_did) {
-    return { error: tr.t('publicSite.notFound.invalidSiteSchema') };
+    return {
+      error: isEs
+        ? 'El archivo site.json publicado no pasó la validación.'
+        : 'Published site.json failed schema validation.',
+    };
   }
 
   return {

@@ -11,9 +11,9 @@
     "apps/*"
   ],
   "scripts": {
-    "build": "npm run build -w @molecular/protocol && npm run build -w @molecular/i18n && npm run build -w @molecular/core && npm run build -w @molecular/shims && npm run build -w @molecular/app-inbox && npm run build -w @molecular/app-feed && npm run build -w @molecular/app-files && npm run build -w @molecular/app-docs && npm run build -w @molecular/app-appointments && npm run build -w @molecular/server && npm run build -w @molecular/node && npm run build -w @molecular/starter-app && npm run build -w @molecular/docs",
+    "build": "npm run build -w @molecular/protocol && npm run build -w @molecular/core && npm run build -w @molecular/shims && npm run build -w @molecular/app-inbox && npm run build -w @molecular/app-feed && npm run build -w @molecular/app-files && npm run build -w @molecular/app-docs && npm run build -w @molecular/app-appointments && npm run build -w @molecular/server && npm run build -w @molecular/node && npm run build -w @molecular/starter-app && npm run build -w @molecular/docs",
     "docs:dev": "npm run dev -w @molecular/docs",
-    "typecheck": "npm run typecheck -w @molecular/protocol && npm run typecheck -w @molecular/i18n && npm run typecheck -w @molecular/core && npm run typecheck -w @molecular/shims && npm run typecheck -w @molecular/app-inbox && npm run typecheck -w @molecular/app-feed && npm run typecheck -w @molecular/app-files && npm run typecheck -w @molecular/app-docs && npm run typecheck -w @molecular/app-appointments && npm run typecheck -w @molecular/server && npm run typecheck -w @molecular/node && npm run typecheck -w @molecular/starter-app",
+    "typecheck": "npm run typecheck -w @molecular/protocol && npm run typecheck -w @molecular/core && npm run typecheck -w @molecular/shims && npm run typecheck -w @molecular/app-inbox && npm run typecheck -w @molecular/app-feed && npm run typecheck -w @molecular/app-files && npm run typecheck -w @molecular/app-docs && npm run typecheck -w @molecular/app-appointments && npm run typecheck -w @molecular/server && npm run typecheck -w @molecular/node && npm run typecheck -w @molecular/starter-app",
     "test": "vitest run",
     "test:watch": "vitest"
   },
