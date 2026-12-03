@@ -1,10 +1,19 @@
-Molecular
+Molecular Foundation
 Copyright (C) 2026 Agenciamientos SA <contact@agenciamientos.org>
 
-SPDX-License-Identifier: GPL-3.0-or-later
+Licensing by workspace:
 
-This project is licensed under the GNU General Public License, version 3 or
-(at your option) any later version (GPL-3.0-or-later).
+1. Relay Server, Companion Node, and Documentation (`apps/server`, `apps/node`, `apps/docs`):
+   SPDX-License-Identifier: AGPL-3.0-or-later
 
-The canonical full text of the GNU General Public License v3.0 is published at:
-https://www.gnu.org/licenses/gpl-3.0.txt
+   Licensed under the GNU Affero General Public License, version 3 or
+   (at your option) any later version (AGPL-3.0-or-later).
+   Canonical text: https://www.gnu.org/licenses/agpl-3.0.txt
+
+2. Protocol, Core Engine, Shims, i18n, App Primitives, and Starter App
+   (`packages/*`, `apps/starter-app`):
+   SPDX-License-Identifier: LGPL-3.0-or-later
+
+   Licensed under the GNU Lesser General Public License, version 3 or
+   (at your option) any later version (LGPL-3.0-or-later).
+   Canonical text: https://www.gnu.org/licenses/lgpl-3.0.txt

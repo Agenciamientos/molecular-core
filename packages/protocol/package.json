@@ -1,6 +1,7 @@
 {
   "name": "@molecular/protocol",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Open, framework- and engine-agnostic P2P protocol primitives for Molecular (DIDs, Personas, Spaces, Capabilities, HPKE Drop-Box, Storefront schemas, and SpaceStore/Shim contracts).",
   "type": "module",
   "exports": {

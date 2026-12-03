@@ -1,6 +1,7 @@
 {
   "name": "@molecular/app-files",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Permissioned Space P2P file repository (Willow metadata index + browser OPFS P2P Disk + WebRTC chunked transfer).",
   "type": "module",
   "exports": {

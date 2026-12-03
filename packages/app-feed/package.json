@@ -1,6 +1,7 @@
 {
   "name": "@molecular/app-feed",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Generic group chat and public message feed app for Molecular Spaces (private encrypted channels or public announcement boards).",
   "type": "module",
   "exports": {

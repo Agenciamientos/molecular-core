@@ -1,6 +1,7 @@
 {
   "name": "@molecular/node",
   "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
   "description": "Companion Linux CLI P2P Storage & Sync Node for Molecular (Node 22+, Willow persistence, filesystem P2P Disk, and WebRTC DataChannel seeding).",
   "type": "module",
   "exports": {

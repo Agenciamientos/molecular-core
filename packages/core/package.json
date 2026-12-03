@@ -1,6 +1,7 @@
 {
   "name": "@molecular/core",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "App-neutral, framework-agnostic local-first client engine for Molecular: WillowSpaceStore and SpaceClient.",
   "type": "module",
   "exports": {

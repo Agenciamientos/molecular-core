@@ -1,6 +1,7 @@
 {
   "name": "@molecular/app-docs",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Collaborative Yjs-backed Space Docs & Wiki for Molecular Spaces (encrypted Willow snapshots, WikiLinks, backlinks, tags, and custom fields).",
   "type": "module",
   "exports": {

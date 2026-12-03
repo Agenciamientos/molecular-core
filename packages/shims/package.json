@@ -1,6 +1,7 @@
 {
   "name": "@molecular/shims",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Removable Web 2 helper shim adapters for Molecular (WebSocket blind-seeding relay, custodial/sovereign identity, HPKE Drop-Box HTTP client, and S3 media upload client).",
   "type": "module",
   "exports": {

@@ -1,6 +1,7 @@
 {
   "name": "@molecular/docs",
   "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
   "description": "User documentation, use cases, and collapsible technical guides for Molecular (docs.molpub.online).",
   "private": true,
   "type": "module",

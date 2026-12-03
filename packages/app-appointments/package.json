@@ -1,6 +1,7 @@
 {
   "name": "@molecular/app-appointments",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Phase 1 storefront, encrypted booking calendar, and contact inbox app for Molecular Spaces.",
   "type": "module",
   "exports": {

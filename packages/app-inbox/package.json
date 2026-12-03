@@ -1,6 +1,7 @@
 {
   "name": "@molecular/app-inbox",
   "version": "0.1.0",
+  "license": "LGPL-3.0-or-later",
   "description": "Generic encrypted asynchronous mail and inbox app for Molecular Spaces (HPKE Drop-Box + private threads).",
   "type": "module",
   "exports": {
