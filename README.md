@@ -26,7 +26,6 @@ Molecular is designed as an **open foundation for sovereign, multi-use-case loca
 | :--- | :--- |
 | [`apps/server`](apps/server) | Single-VPS removable helper server (Fastify v5, `node:sqlite`, Willow blind seeder/WS relay, Spaces, Auth, Device Pairing, HPKE Drop-Box + VAPID push, media broker, encrypted backups, and public JSON discovery endpoints). Exposes a `MolecularServerPlugin` interface for external extensions. |
 | [`apps/node`](apps/node) | Companion Linux CLI/TUI P2P storage & sync daemon (Node 22+, Willow persistence, protected filesystem sync, and WebRTC DataChannel seeding). |
-| [`apps/docs`](apps/docs) | VitePress documentation site (EN/ES). |
 
 ---
 
@@ -59,9 +58,6 @@ npm run start -w @molecular/server
 
 # Run the browser starter app (Vite dev server on port 5174)
 npm run dev -w @molecular/starter-app
-
-# Run the documentation site (VitePress on port 5175)
-npm run docs:dev
 ```
 
 ---
@@ -98,7 +94,7 @@ await server.start();
 
 Copyright (C) 2026 Agenciamientos SA `<contact@agenciamientos.org>`
 
-- **`apps/server`, `apps/node`, `apps/docs`:** Licensed under [`AGPL-3.0-or-later`](https://www.gnu.org/licenses/agpl-3.0.txt).
+- **`apps/server`, `apps/node`:** Licensed under [`AGPL-3.0-or-later`](https://www.gnu.org/licenses/agpl-3.0.txt).
 - **`packages/*`, `apps/starter-app`:** Licensed under [`LGPL-3.0-or-later`](https://www.gnu.org/licenses/lgpl-3.0.txt).
 
 See [LICENSE](LICENSE) for full details.

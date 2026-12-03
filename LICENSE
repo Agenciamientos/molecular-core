@@ -3,7 +3,7 @@ Copyright (C) 2026 Agenciamientos SA <contact@agenciamientos.org>
 
 Licensing by workspace:
 
-1. Relay Server, Companion Node, and Documentation (`apps/server`, `apps/node`, `apps/docs`):
+1. Relay Server and Companion Node (`apps/server`, `apps/node`):
    SPDX-License-Identifier: AGPL-3.0-or-later
 
    Licensed under the GNU Affero General Public License, version 3 or
