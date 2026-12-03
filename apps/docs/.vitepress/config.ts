@@ -53,7 +53,7 @@ export default defineConfig({
           { text: 'Start Here', link: '/start/what-is-molecular' },
           { text: 'Guides', link: '/guide/account-and-security' },
           { text: 'Use Cases', link: '/use-cases/service-business' },
-          { text: 'Coming Soon', link: '/coming-soon/companion-node' },
+          { text: 'Coming Soon', link: '/coming-soon/audio-calls' },
           { text: 'FAQ', link: '/faq' },
           { text: 'Open App', link: 'https://app.molpub.online' },
         ],
@@ -73,6 +73,7 @@ export default defineConfig({
               { text: 'Storefront & Bookings', link: '/guide/storefront-and-bookings' },
               { text: 'Group Spaces & Permissions', link: '/guide/groups-and-permissions' },
               { text: 'P2P Files (Browser P2P Disk)', link: '/guide/p2p-files' },
+              { text: 'Companion Sync Node (CLI)', link: '/guide/companion-node' },
               { text: 'Collaborative Docs & Wiki', link: '/guide/docs-and-wiki' },
               { text: 'Feed, Live Chats & Apps', link: '/guide/feed-chats-and-apps' },
             ],
@@ -88,7 +89,6 @@ export default defineConfig({
           {
             text: 'Coming Soon',
             items: [
-              { text: 'Companion Sync Node', link: '/coming-soon/companion-node' },
               { text: 'P2P Group Audio & Screen Share', link: '/coming-soon/audio-calls' },
               { text: 'Directories, RSS & Fediverse', link: '/coming-soon/directories-and-syndication' },
             ],
@@ -128,7 +128,7 @@ export default defineConfig({
           { text: 'Comenzar', link: '/es/start/what-is-molecular' },
           { text: 'Guías', link: '/es/guide/account-and-security' },
           { text: 'Casos de Uso', link: '/es/use-cases/service-business' },
-          { text: 'Próximamente', link: '/es/coming-soon/companion-node' },
+          { text: 'Próximamente', link: '/es/coming-soon/audio-calls' },
           { text: 'Preguntas', link: '/es/faq' },
           { text: 'Abrir App', link: 'https://app.molpub.online' },
         ],
@@ -148,6 +148,7 @@ export default defineConfig({
               { text: 'Página Pública y Reservas', link: '/es/guide/storefront-and-bookings' },
               { text: 'Espacios Grupales y Permisos', link: '/es/guide/groups-and-permissions' },
               { text: 'Archivos P2P (Disco P2P del Navegador)', link: '/es/guide/p2p-files' },
+              { text: 'Nodo Compañero (CLI Linux)', link: '/es/guide/companion-node' },
               { text: 'Documentos y Wiki Colaborativa', link: '/es/guide/docs-and-wiki' },
               { text: 'Feed, Chats en Vivo y Apps', link: '/es/guide/feed-chats-and-apps' },
             ],
@@ -163,7 +164,6 @@ export default defineConfig({
           {
             text: 'Próximamente',
             items: [
-              { text: 'Nodo Compañero de Sincronización', link: '/es/coming-soon/companion-node' },
               { text: 'Llamadas de Audio P2P y Pantalla', link: '/es/coming-soon/audio-calls' },
               { text: 'Directorios, RSS y Fediverso', link: '/es/coming-soon/directories-and-syndication' },
             ],
