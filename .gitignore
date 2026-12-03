@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.vitepress/cache/
 apps/server/public/
 coverage/
 data/
