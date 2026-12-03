@@ -114,6 +114,24 @@ export async function derivePersonaKeyPair(
   return ed25519KeyPairFromSeed(seed);
 }
 
+export function ed25519KeyPairFromPrivateKey(privateKey: Uint8Array): Ed25519KeyPair {
+  if (privateKey.byteLength !== 32) {
+    throw new RangeError(`Expected 32-byte Ed25519 private key, received ${privateKey.byteLength} bytes.`);
+  }
+  return ed25519KeyPairFromSeed(privateKey.slice());
+}
+
+export function x25519KeyPairFromPrivateKey(privateKey: Uint8Array): X25519KeyPair {
+  if (privateKey.byteLength !== 32) {
+    throw new RangeError(`Expected 32-byte X25519 private key, received ${privateKey.byteLength} bytes.`);
+  }
+  const copy = privateKey.slice();
+  return {
+    publicKey: x25519.getPublicKey(copy),
+    privateKey: copy,
+  };
+}
+
 export function generateEd25519KeyPair(): Ed25519KeyPair {
   const privateKey = ed25519.utils.randomPrivateKey();
   return ed25519KeyPairFromSeed(privateKey);

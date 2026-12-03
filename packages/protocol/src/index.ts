@@ -19,12 +19,14 @@ export {
   deriveRootManifestEncryptionKey,
   deriveRootManifestSigningKey,
   type Ed25519KeyPair,
+  ed25519KeyPairFromPrivateKey,
   generateEd25519KeyPair,
   generateX25519KeyPair,
   hkdfDeriveBytes,
   isValidRootMnemonic,
   mnemonicToRootSeed,
   type X25519KeyPair,
+  x25519KeyPairFromPrivateKey,
 } from './identity/derivation.js';
 export {
   type DeviceSealedPayload,
@@ -191,6 +193,7 @@ export {
   utf8ToBytes,
 } from './utils/bytes.js';
 export { canonicalJsonBytes, canonicalJsonStringify } from './utils/canonical-json.js';
+export { generateQrMatrix, renderTerminalQr } from './utils/qr-code.js';
 export {
   isSafeMarkdownLinkUrl,
   markdownToPlainExcerpt,

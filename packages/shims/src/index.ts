@@ -92,6 +92,38 @@ export {
 // Media upload broker shim
 export { HttpMediaShim, type HttpMediaShimOptions } from './media/http-media-shim.js';
 
+// Multi-member Space invites & join handshakes
+export {
+  deriveInviteHandoffKeys,
+  encodeMemberIdentityCard,
+  encodePublicGroupInviteUrl,
+  encodeSpaceMemberInvite,
+  extractInviteSecretFromInput,
+  fetchOneClickSpaceInvite,
+  GROUP_JOIN_APPROVAL_SCHEMA_URI,
+  GROUP_JOIN_REQUEST_SCHEMA_URI,
+  type GroupJoinApprovalBody,
+  GroupJoinApprovalBodySchema,
+  type GroupJoinRequestBody,
+  GroupJoinRequestBodySchema,
+  type MemberIdentityCard,
+  MemberIdentityCardSchema,
+  ONE_CLICK_SPACE_INVITE_SCHEMA_URI,
+  type OneClickSpaceInviteBundle,
+  OneClickSpaceInviteBundleSchema,
+  parseMemberIdentityCard,
+  parsePublicGroupInviteInput,
+  parseSpaceMemberInvite,
+  pollGroupJoinApproval,
+  type PublicGroupInviteLink,
+  PublicGroupInviteLinkSchema,
+  publishGroupJoinApproval,
+  publishOneClickSpaceInvite,
+  type SpaceMemberInvite,
+  SpaceMemberInviteSchema,
+  submitGroupJoinRequest,
+} from './spaces/invites.js';
+
 // External App UCAN Delegation SDK (Stage 7)
 export {
   type AppAuthorizationGrant,
