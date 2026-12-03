@@ -1,22 +1,3 @@
-export { createAdminServer, type CreateAdminServerOptions } from './admin/server.js';
-export {
-  type AdminAccountDetail,
-  type AdminAccountSummary,
-  type AdminAuditEntry,
-  type AdminBlocklistEntry,
-  type AdminCreatedVoucher,
-  AdminError,
-  AdminService,
-  type AdminSpaceDetail,
-  type AdminSpaceSummary,
-  type AdminVoucherSummary,
-  type TakedownResult,
-} from './admin/service.js';
-export {
-  ADMIN_SESSION_COOKIE_NAME,
-  type AdminSession,
-  AdminSessionStore,
-} from './admin/session.js';
 export {
   envelopeDecrypt,
   envelopeEncrypt,
@@ -62,8 +43,18 @@ export {
   S3BackupStorageAdapter,
   type StoredBackupObject,
 } from './backup/storage.js';
+export {
+  buildCustomDomainDnsInstructions,
+  createNodeDnsResolver,
+  CUSTOM_DOMAIN_TXT_PREFIX,
+  CUSTOM_DOMAIN_TXT_VALUE_PREFIX,
+  type CustomDomainDnsResolver,
+  type CustomDomainVerificationResult,
+  generateCustomDomainVerificationToken,
+  normalizeAndValidateCustomDomain,
+  verifyCustomDomainDns,
+} from './handles/custom-domain-verifier.js';
 export { HandleRegistrySigner, RESERVED_SUBDOMAINS } from './handles/registry-signer.js';
-export { type AdminCliRuntimeOptions, runAdminCli } from './cli.js';
 export {
   type AdminConfig,
   type BackupConfig,
@@ -123,6 +114,23 @@ export {
   processMediaUpload,
 } from './media/processor.js';
 export {
+  type MolecularServerContext,
+  type MolecularServerPlugin,
+  type MolecularServerPluginHooks,
+} from './plugins.js';
+export {
+  buildPaidSubdomainRedirectUrl,
+  isCustomDomainActiveForSpace,
+  isPaidSubdomainEligible,
+  isStorefrontRootHost,
+  loadValidatedSiteByHandle,
+  loadValidatedSiteForHost,
+  registerDiscoveryRoutes,
+  resolveSpaceRecordByHandleOrAlias,
+  resolveStorefrontSpace,
+} from './routes/discovery.js';
+export type { SyncWsController } from './routes/sync-ws.js';
+export {
   createMolecularServer,
   type CreateMolecularServerOptions,
   type MolecularServerInstance,
@@ -138,25 +146,3 @@ export {
   initWillowKvSchema,
   SqliteKvDriver,
 } from './storage/sqlite-kv-driver.js';
-export {
-  buildCustomDomainDnsInstructions,
-  createNodeDnsResolver,
-  CUSTOM_DOMAIN_TXT_PREFIX,
-  CUSTOM_DOMAIN_TXT_VALUE_PREFIX,
-  type CustomDomainDnsResolver,
-  type CustomDomainVerificationResult,
-  generateCustomDomainVerificationToken,
-  normalizeAndValidateCustomDomain,
-  verifyCustomDomainDns,
-} from './storefront/custom-domain-verifier.js';
-export {
-  escapeHtml,
-  renderBlogIndexHtml,
-  renderBlogPostHtml,
-  renderStorefrontHtml,
-  renderStorefrontNotFoundHtml,
-  type StorefrontAnnouncement,
-  StorefrontAnnouncementSchema,
-  type StorefrontPostImage,
-  StorefrontPostImageSchema,
-} from './storefront/renderer.js';

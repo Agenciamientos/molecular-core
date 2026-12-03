@@ -24,7 +24,7 @@ import {
   generateCustomDomainVerificationToken,
   normalizeAndValidateCustomDomain,
   verifyCustomDomainDns,
-} from '../storefront/custom-domain-verifier.js';
+} from '../handles/custom-domain-verifier.js';
 import { assertCoreHost, requireAuth, sendZodError } from './helpers.js';
 
 const LOWERCASE_LETTERS = 'abcdefghijklmnopqrstuvwxyz';

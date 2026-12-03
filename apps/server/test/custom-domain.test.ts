@@ -17,6 +17,7 @@ import {
 } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createAdminPlugin } from '../src/admin/index.js';
 import {
   createMolecularServer,
   type CustomDomainDnsResolver,
@@ -24,6 +25,7 @@ import {
   normalizeAndValidateCustomDomain,
   verifyCustomDomainDns,
 } from '../src/index.js';
+import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 function createMockDnsResolver(records: {
   cname?: Record<string, string[]>;
@@ -178,6 +180,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
       aaaa: {},
     };
 
+    const admin = createAdminPlugin();
     const server = await createMolecularServer({
       config: {
         dataDir,
@@ -190,6 +193,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
         botChallenge: { mode: 'none', powDifficulty: 10 },
       },
       dnsResolver: createMockDnsResolver(dnsRecords),
+      plugins: [createStorefrontPlugin(), admin.plugin],
     });
     servers.push(server);
     const baseUrl = await server.start();
@@ -202,7 +206,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     );
 
     // 2. Starter plan also rejected (Pro-only)
-    server.adminService.updateAccountPlan(owner.reg.accountId, {
+    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
       planTier: 'starter',
       reason: 'test starter',
     });
@@ -211,7 +215,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     );
 
     // 3. Upgrade to Pro -> setCustomDomain succeeds in pending state
-    server.adminService.updateAccountPlan(owner.reg.accountId, {
+    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
       planTier: 'pro',
       reason: 'test pro',
     });
@@ -314,7 +318,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
 
     // 6. Another Pro account cannot steal the domain
     const other = await setupOwner(baseUrl, 'other-pro');
-    server.adminService.updateAccountPlan(other.reg.accountId, {
+    admin.adminService!.updateAccountPlan(other.reg.accountId, {
       planTier: 'pro',
       reason: 'test other pro',
     });
@@ -323,7 +327,7 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     ).rejects.toThrow(/already connected/i);
 
     // 7. Downgrade from Pro to Starter immediately disables Caddy tls-ask and storefront serving
-    server.adminService.updateAccountPlan(owner.reg.accountId, {
+    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
       planTier: 'starter',
       reason: 'downgrade test',
     });
@@ -346,11 +350,11 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
     expect(cleared.customDomainStatus).toBeNull();
 
     // 9. Admin CLI/service override works on Pro account
-    server.adminService.updateAccountPlan(owner.reg.accountId, {
+    admin.adminService!.updateAccountPlan(owner.reg.accountId, {
       planTier: 'pro',
       reason: 're-upgrade',
     });
-    const adminRes = server.adminService.setSpaceCustomDomain(owner.spaceKey.did, {
+    const adminRes = admin.adminService!.setSpaceCustomDomain(owner.spaceKey.did, {
       domain: 'agenciamientos.org',
       verified: true,
       reason: 'Agency client',

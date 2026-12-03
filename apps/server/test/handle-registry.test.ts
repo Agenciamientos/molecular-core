@@ -20,11 +20,12 @@ import {
 } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { type AdminService, createAdminPlugin, runAdminCli } from '../src/admin/index.js';
 import {
   createMolecularServer,
   type MolecularServerInstance,
-  runAdminCli,
 } from '../src/index.js';
+import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const ADMIN_TOKEN = 'handle-registry-test-admin-token-32chars';
@@ -42,10 +43,12 @@ afterEach(async () => {
 
 async function startClockedServer(getNow: () => number): Promise<{
   server: MolecularServerInstance;
+  adminService: AdminService;
   baseUrl: string;
   adminUrl: string;
 }> {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'molecular-handles-'));
+  const admin = createAdminPlugin();
   const server = await createMolecularServer({
     config: {
       host: '127.0.0.1',
@@ -67,15 +70,16 @@ async function startClockedServer(getNow: () => number): Promise<{
       },
     },
     now: getNow,
+    plugins: [createStorefrontPlugin(), admin.plugin],
   });
 
   const baseUrl = await server.start();
-  const adminUrl = server.adminAddress!;
+  const adminUrl = admin.adminAddress!;
   cleanups.push(async () => {
     await server.close();
     await fs.rm(dataDir, { recursive: true, force: true });
   });
-  return { server, baseUrl, adminUrl };
+  return { server, adminService: admin.adminService!, baseUrl, adminUrl };
 }
 
 async function createPublishedSpace(baseUrl: string, name: string) {
@@ -141,7 +145,7 @@ async function createPublishedSpace(baseUrl: string, name: string) {
 describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Signed Proofs', () => {
   it('reserves clean vanity handles for 30 days on Free signup, blocks squatting, enforces paid claim, preserves 301 alias, and verifies Ed25519 lease receipts', async () => {
     let clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, baseUrl } = await startClockedServer(() => clockMs);
+    const { server, adminService, baseUrl } = await startClockedServer(() => clockMs);
 
     // 0. Discover registry public signing key
     const regDiscoveryRes = await fetch(`${baseUrl}/.well-known/molecular-registry.json`, {
@@ -243,7 +247,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
     // 4. Bob (Paid Starter) cannot steal "cedar" during Alice's 30-day reservation
     const bob = await createPublishedSpace(baseUrl, 'Bob Copycat');
-    server.adminService.updateAccountPlan(bob.identity.getAccountId()!, {
+    adminService.updateAccountPlan(bob.identity.getAccountId()!, {
       planTier: 'starter',
       reason: 'test-paid-bob',
       actor: 'test',
@@ -263,7 +267,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     } satisfies Partial<ShimHttpError>);
 
     // 6. Upgrade Alice to Starter -> claims "cedar" vanity subdomain cleanly
-    server.adminService.updateAccountPlan(alice.identity.getAccountId()!, {
+    adminService.updateAccountPlan(alice.identity.getAccountId()!, {
       planTier: 'starter',
       reason: 'test-paid-alice',
       actor: 'test',
@@ -328,7 +332,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
   it('releases expired 30-day reservations to the open paid market and supports admin CLI spaces set-handle', async () => {
     let clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
+    const { server, adminService, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
 
     // Carol (Free) reserves "mesa"
     const carol = await createPublishedSpace(baseUrl, 'Mesa Cafe');
@@ -353,7 +357,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
     // Dave (Paid Starter) claims "mesa" after expiry
     const dave = await createPublishedSpace(baseUrl, 'Mesa Pro Studio');
-    server.adminService.updateAccountPlan(dave.identity.getAccountId()!, {
+    adminService.updateAccountPlan(dave.identity.getAccountId()!, {
       planTier: 'starter',
       reason: 'test-paid-dave',
       actor: 'test',
@@ -419,7 +423,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
 
   it('creates, lists, revokes, and atomically redeems single-use plan activation vouchers to unlock vanity subdomain claims', async () => {
     const clockMs = Date.parse('2026-11-30T12:00:00.000Z');
-    const { server, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
+    const { server, adminService, baseUrl, adminUrl } = await startClockedServer(() => clockMs);
 
     const runCli = async (args: string[]) => {
       const out: string[] = [];
@@ -502,7 +506,7 @@ describe('Handle Registry: 30-Day Reservations, Vanity Claims, 301 Aliases & Sig
     const v3Res = await runCli(['vouchers', 'create', '--tier', 'starter', '--json']);
     const v3 = (JSON.parse(v3Res.stdout) as { vouchers: Array<{ id: string; code: string }> })
       .vouchers[0]!;
-    server.adminService.updateAccountPlan(user.identity.getAccountId()!, {
+    adminService.updateAccountPlan(user.identity.getAccountId()!, {
       planTier: 'pro',
       reason: 'pro-upgrade',
       actor: 'test',

@@ -6,8 +6,6 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 
-import { createAdminServer } from './admin/server.js';
-import { AdminService } from './admin/service.js';
 import { ResendMailer } from './auth/resend-mailer.js';
 import { AuthService, type Mailer, MemoryMailer } from './auth/service.js';
 import { BackupService } from './backup/service.js';
@@ -19,22 +17,27 @@ import {
   createBotChallengeVerifier,
 } from './dropbox/bot-challenge.js';
 import { type PushSender, WebPushSender } from './dropbox/push.js';
+import type { CustomDomainDnsResolver } from './handles/custom-domain-verifier.js';
 import { HandleRegistrySigner } from './handles/registry-signer.js';
 import {
   LocalDiskObjectStorageAdapter,
   type ObjectStorageAdapter,
   S3ObjectStorageAdapter,
 } from './media/object-storage.js';
+import type {
+  MolecularServerContext,
+  MolecularServerPlugin,
+  MolecularServerPluginHooks,
+} from './plugins.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerChatInviteRoutes } from './routes/chat-invites.js';
 import { registerDevicePairingRoutes } from './routes/device-pairing.js';
+import { registerDiscoveryRoutes } from './routes/discovery.js';
 import { registerDropBoxRoutes } from './routes/dropbox.js';
 import { registerMediaRoutes } from './routes/media.js';
 import { registerSpaceRoutes } from './routes/spaces.js';
-import { registerStorefrontRoutes } from './routes/storefront.js';
 import { registerSyncWsRoute } from './routes/sync-ws.js';
 import { SpaceStoreManager } from './storage/space-store-manager.js';
-import type { CustomDomainDnsResolver } from './storefront/custom-domain-verifier.js';
 
 export interface CreateMolecularServerOptions {
   config?: Partial<ServerConfig>;
@@ -46,18 +49,15 @@ export interface CreateMolecularServerOptions {
   /** Optional DNS resolver override for deterministic custom domain verification tests. */
   dnsResolver?: CustomDomainDnsResolver;
   logger?: boolean;
-  /** Optional clock override for deterministic admin session expiration tests. */
-  adminNow?: () => number;
   /** Optional clock override for deterministic handle reservation/lease tests. */
   now?: () => number;
+  /** Optional plugins extending the foundation server (e.g. storefront SSR, admin control plane). */
+  plugins?: readonly MolecularServerPlugin[];
 }
 
 export interface MolecularServerInstance {
   readonly app: FastifyInstance;
-  readonly adminApp?: FastifyInstance;
-  readonly adminService: AdminService;
   readonly backupService?: BackupService;
-  adminAddress?: string;
   readonly config: ServerConfig;
   readonly controlDb: ControlPlaneDb;
   readonly spaceStoreManager: SpaceStoreManager;
@@ -222,7 +222,7 @@ export async function createMolecularServer(
     now: options.now,
   });
   registerMediaRoutes(app, { config, controlDb, authService, objectStorage });
-  registerStorefrontRoutes(app, {
+  registerDiscoveryRoutes(app, {
     config,
     controlDb,
     spaceStoreManager,
@@ -240,24 +240,29 @@ export async function createMolecularServer(
       })
     : undefined;
 
-  const adminService = new AdminService({
+  const pluginCtx: MolecularServerContext = {
+    app,
+    config,
     controlDb,
     spaceStoreManager,
-    objectStorage,
+    authService,
     handleRegistrySigner,
     syncWsController,
+    mailer,
+    pushSender,
+    objectStorage,
     backupService,
-    domainConfig: config,
-  });
+    now: options.now,
+    logger: options.logger,
+  };
 
-  const adminServer = config.admin
-    ? await createAdminServer({
-        adminConfig: config.admin,
-        adminService,
-        logger: options.logger,
-        now: options.adminNow,
-      })
-    : undefined;
+  const pluginHooks: MolecularServerPluginHooks[] = [];
+  for (const plugin of options.plugins ?? []) {
+    const hooks = await plugin.register(pluginCtx);
+    if (hooks) {
+      pluginHooks.push(hooks);
+    }
+  }
 
   const sweepTimer = setInterval(() => {
     try {
@@ -272,8 +277,6 @@ export async function createMolecularServer(
 
   const instance: MolecularServerInstance = {
     app,
-    adminApp: adminServer?.app,
-    adminService,
     backupService,
     config,
     controlDb,
@@ -285,16 +288,22 @@ export async function createMolecularServer(
     objectStorage,
     async start(): Promise<string> {
       const address = await app.listen({ host: config.host, port: config.port });
-      if (adminServer && config.admin) {
-        try {
-          instance.adminAddress = await adminServer.app.listen({
-            host: config.admin.host,
-            port: config.admin.port,
-          });
-        } catch (err) {
-          await app.close();
-          throw err;
+      const started: MolecularServerPluginHooks[] = [];
+      try {
+        for (const hooks of pluginHooks) {
+          if (hooks.start) {
+            await hooks.start();
+          }
+          started.push(hooks);
         }
+      } catch (err) {
+        for (const hooks of started.reverse()) {
+          if (hooks.close) {
+            await hooks.close().catch(() => {});
+          }
+        }
+        await app.close();
+        throw err;
       }
       return address;
     },
@@ -304,8 +313,10 @@ export async function createMolecularServer(
       }
       closed = true;
       clearInterval(sweepTimer);
-      if (adminServer) {
-        await adminServer.app.close();
+      for (const hooks of [...pluginHooks].reverse()) {
+        if (hooks.close) {
+          await hooks.close();
+        }
       }
       await app.close();
       await spaceStoreManager.close();

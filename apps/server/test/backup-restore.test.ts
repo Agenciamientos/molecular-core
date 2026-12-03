@@ -23,6 +23,7 @@ import {
 import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createAdminPlugin, runAdminCli } from '../src/admin/index.js';
 import {
   createMolecularServer,
   decryptSnapshotEnvelope,
@@ -33,9 +34,9 @@ import {
   MemoryPushSender,
   type MolecularServerInstance,
   packSnapshotBundle,
-  runAdminCli,
   unpackSnapshotBundle,
 } from '../src/index.js';
+import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 const ADMIN_TOKEN = 'backup-test-admin-secret-token-2026';
 
@@ -138,6 +139,7 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     await fs.mkdir(dataDir1, { recursive: true });
     await fs.writeFile(path.join(dataDir1, '.dev-vault-kek'), 'must-never-be-backed-up');
 
+    const admin1 = createAdminPlugin();
     const server1 = await createMolecularServer({
       config: {
         host: '127.0.0.1',
@@ -166,12 +168,13 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
       mailer: new MemoryMailer(),
       pushSender: new MemoryPushSender(),
       objectStorage: new LocalDiskObjectStorageAdapter(path.join(dataDir1, 'media')),
+      plugins: [createStorefrontPlugin(), admin1.plugin],
     });
 
     const baseUrl1 = await server1.start();
     server1.config.publicBaseUrl = baseUrl1;
     activeServers.push(server1);
-    const adminUrl1 = server1.adminAddress!;
+    const adminUrl1 = admin1.adminAddress!;
 
     // 1. Seed real user data: sovereign identity, Space, media upload, storefront, WS sync, Drop-Box booking
     const http1 = new ShimHttpClient({ baseUrl: baseUrl1 });
@@ -352,6 +355,7 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     await expect(fs.stat(path.join(restoredDir, 'willow.sqlite-wal'))).rejects.toThrow();
 
     // 6. Boot fresh Server #2 strictly from restoredDir
+    const admin2 = createAdminPlugin();
     const server2 = await createMolecularServer({
       config: {
         host: '127.0.0.1',
@@ -372,6 +376,7 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
       mailer: new MemoryMailer(),
       pushSender: new MemoryPushSender(),
       objectStorage: new LocalDiskObjectStorageAdapter(path.join(restoredDir, 'media')),
+      plugins: [createStorefrontPlugin(), admin2.plugin],
     });
 
     const baseUrl2 = await server2.start();
@@ -395,7 +400,7 @@ describe('Encrypted Cold-Snapshot Backup & Full Disaster-Recovery Restore Drill'
     expect(restoredSite.spaceDid).toBe(spaceKey.did);
 
     const stats2 = await execCli(['stats', '--json'], {
-      MOLECULAR_ADMIN_URL: server2.adminAddress!,
+      MOLECULAR_ADMIN_URL: admin2.adminAddress!,
       MOLECULAR_ADMIN_TOKEN: ADMIN_TOKEN,
     });
     expect(stats2.code).toBe(0);

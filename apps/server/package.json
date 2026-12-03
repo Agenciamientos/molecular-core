@@ -1,6 +1,7 @@
 {
   "name": "@molecular/server",
   "version": "0.1.0",
+  "license": "AGPL-3.0-or-later",
   "description": "Single-VPS removable helper server for Molecular (Node 22 + node:sqlite control plane, Willow blind seeder, subdomain site.json gateway, HPKE Drop-Box + VAPID push, custodial vault, and Sharp/S3 media broker).",
   "type": "module",
   "exports": {
@@ -18,6 +19,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/main.js",
+    "start:commercial": "node dist/main-commercial.js",
     "admin": "node dist/cli.js",
     "test": "vitest run"
   },

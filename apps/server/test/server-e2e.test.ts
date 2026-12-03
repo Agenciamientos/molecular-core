@@ -34,6 +34,7 @@ import {
 import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { createAdminPlugin } from '../src/admin/index.js';
 import {
   createMolecularServer,
   MemoryMailer,
@@ -41,6 +42,7 @@ import {
   MemoryPushSender,
   type MolecularServerInstance,
 } from '../src/index.js';
+import { createStorefrontPlugin } from '../src/storefront/index.js';
 
 const activeServers: MolecularServerInstance[] = [];
 const tempDirs: string[] = [];
@@ -58,6 +60,7 @@ async function startTestServer(overrides?: {
   const pushSender = new MemoryPushSender();
   const objectStorage = new MemoryObjectStorageAdapter();
 
+  const admin = createAdminPlugin();
   const server = await createMolecularServer({
     config: {
       host: '127.0.0.1',
@@ -76,6 +79,7 @@ async function startTestServer(overrides?: {
     mailer,
     pushSender,
     objectStorage,
+    plugins: [createStorefrontPlugin(), admin.plugin],
   });
 
   const baseUrl = await server.start();
@@ -83,7 +87,7 @@ async function startTestServer(overrides?: {
   server.config.publicBaseUrl = baseUrl;
   activeServers.push(server);
 
-  return { server, baseUrl, mailer, pushSender, objectStorage };
+  return { server, adminService: admin.adminService!, baseUrl, mailer, pushSender, objectStorage };
 }
 
 afterEach(async () => {
@@ -131,7 +135,7 @@ async function createSampleSpace() {
 
 describe('Single-VPS Helper Server + Client Shims E2E', () => {
   it('authenticates sovereign keys, blind-seeds over WebSocket, renders subdomain site.json with strict isolation, and recovers on a fresh device', async () => {
-    const { server, baseUrl } = await startTestServer();
+    const { server, adminService, baseUrl } = await startTestServer();
     const httpClient = new ShimHttpClient({ baseUrl });
     const identity = new SovereignIdentityShim({ httpClient });
     await identity.unlock();
@@ -173,7 +177,7 @@ describe('Single-VPS Helper Server + Client Shims E2E', () => {
     // Upgrade account to Starter so it can claim a clean vanity subdomain without the 3-letter free suffix
     const accounts = server.controlDb.listAccounts();
     expect(accounts).toHaveLength(1);
-    server.adminService.updateAccountPlan(accounts[0]!.id, {
+    adminService.updateAccountPlan(accounts[0]!.id, {
       planTier: 'starter',
       reason: 'test-upgrade',
       actor: 'test',
