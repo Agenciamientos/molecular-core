@@ -36,6 +36,16 @@ function appRecordPath(appId: string, recordId: string): string {
   return `/apps/${appId}/${recordId}`;
 }
 
+export class EpochKeyUnavailableError extends Error {
+  public readonly epochId: number;
+
+  constructor(message: string, epochId: number) {
+    super(message);
+    this.name = 'EpochKeyUnavailableError';
+    this.epochId = epochId;
+  }
+}
+
 export interface SpaceClientOptions {
   store: SpaceStore;
   /** Active local actor (Persona or Device) signing entries and reading wrapped epoch keys. */
@@ -301,7 +311,10 @@ export class SpaceClient {
       if (event.type === 'molecular/control/key.rotate/v1' && event.payload.epochId === epochId) {
         const wrappedJson = event.payload.wrappedKeys[this.actor.did];
         if (!wrappedJson) {
-          throw new Error(`No wrapped key for actor ${this.actor.did} in epoch ${epochId}.`);
+          throw new EpochKeyUnavailableError(
+            `No wrapped key for actor ${this.actor.did} in epoch ${epochId}.`,
+            epochId,
+          );
         }
         const wrapped = WrappedEpochKeySchema.parse(JSON.parse(wrappedJson));
         const unwrapped = await unwrapEpochKey(
@@ -315,7 +328,10 @@ export class SpaceClient {
       }
     }
 
-    throw new Error(`Epoch ${epochId} not found in Space Control Log.`);
+    throw new EpochKeyUnavailableError(
+      `Epoch ${epochId} not found in Space Control Log.`,
+      epochId,
+    );
   }
 
   /**
@@ -642,8 +658,16 @@ export class SpaceClient {
 
     for (const entry of entries) {
       const id = entry.path.slice(prefix.length + 1);
-      const data = await this.decodeEntryBytes<T>(appId, entry.bytes, mode);
-      results.push({ id, data });
+      try {
+        const data = await this.decodeEntryBytes<T>(appId, entry.bytes, mode);
+        results.push({ id, data });
+      } catch (err) {
+        if (err instanceof EpochKeyUnavailableError) {
+          // Skip entries encrypted under epochs unavailable to this actor (e.g. pre-join or post-revocation).
+          continue;
+        }
+        throw err;
+      }
     }
     return results;
   }

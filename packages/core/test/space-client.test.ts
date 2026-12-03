@@ -189,4 +189,70 @@ describe('SpaceClient (app-neutral substrate)', () => {
       /No wrapped key/,
     );
   });
+
+  it('listAppJson skips entries from epochs unavailable to the actor while getAppJson still throws', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const member = generateEd25519KeyPair();
+    const memberX25519 = generateX25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    const stewardStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: steward,
+    });
+    const stewardClient = await SpaceClient.createSpace({
+      store: stewardStore,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropbox,
+    });
+
+    // Write pre-join record in epoch 1
+    await stewardClient.putAppJson('files', 'pre-join', { name: 'old.pdf' }, 'private');
+
+    // Add member -> rotates to epoch 2 without handing off epoch 1 key
+    const added = await stewardClient.addMember({
+      targetDid: member.did,
+      targetX25519PublicKey: memberX25519.publicKey,
+      role: 'member',
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX25519.publicKey }],
+    });
+    expect(added.epochId).toBe(2);
+
+    // Write post-join record in epoch 2
+    await stewardClient.putAppJson('files', 'post-join', { name: 'new.pdf' }, 'private');
+
+    const memberStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: member,
+    });
+    const [tx1, tx2] = createMemoryTransportPair();
+    await Promise.all([stewardStore.sync(tx1), memberStore.sync(tx2)]);
+
+    // Without preloaded historical keys: listAppJson skips epoch 1 cleanly and returns epoch 2
+    const memberClient = new SpaceClient({
+      store: memberStore,
+      actor: member,
+      actorX25519: memberX25519,
+    });
+    const listed = await memberClient.listAppJson<{ name: string }>('files', 'private');
+    expect(listed).toEqual([{ id: 'post-join', data: { name: 'new.pdf' } }]);
+    await expect(memberClient.getAppJson('files', 'pre-join', 'private')).rejects.toThrow(
+      /No wrapped key/,
+    );
+
+    // With preloaded historical keys exported by Steward: member decrypts both epoch 1 and 2
+    const historicalKeys = await stewardClient.exportUnlockedEpochKeys();
+    const memberWithHistory = new SpaceClient({
+      store: memberStore,
+      actor: member,
+      actorX25519: memberX25519,
+      preloadedEpochKeys: historicalKeys,
+    });
+    const listedAll = await memberWithHistory.listAppJson<{ name: string }>('files', 'private');
+    expect(listedAll.map((r) => r.id).sort()).toEqual(['post-join', 'pre-join']);
+  });
 });
