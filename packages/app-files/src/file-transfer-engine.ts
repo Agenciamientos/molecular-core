@@ -3,6 +3,8 @@ import {
   type EphemeralChannel,
   utf8ToBytes,
 } from '@molecular/protocol';
+import { sha256 } from '@noble/hashes/sha2';
+import { bytesToHex } from '@noble/hashes/utils';
 
 import { computeSha256Hex, type FileRecord } from './files-app.js';
 import type { LocalFileStorage } from './local-file-storage.js';
@@ -44,6 +46,18 @@ export interface FileTransferProgress {
   chunksReceived: number;
   totalChunks: number;
   error?: string;
+}
+
+/**
+ * Sequential byte sink for direct P2P downloads that bypass local OPFS/P2P Disk storage.
+ */
+export interface DirectFileDownloadSink {
+  /** Receives verified-length chunks in strict sequential order (`0, 1, 2, ...`). */
+  writeChunk(bytes: Uint8Array): Promise<void>;
+  /** Called only after all chunks are written and the full SHA-256 digest matches. */
+  close(): Promise<void>;
+  /** Called on cancellation, network error, or SHA-256 verification failure. */
+  abort(reason?: Error): Promise<void>;
 }
 
 export interface SpaceFileTransferEngineOptions {
@@ -435,6 +449,160 @@ export class SpaceFileTransferEngine {
       }
       throw err;
     } finally {
+      this.activeControllers.delete(hash);
+    }
+  }
+
+  /**
+   * Streams a file directly from online connected Space seeders into an arbitrary
+   * sequential `DirectFileDownloadSink` (e.g., browser File System Access API or
+   * Service Worker streaming download) without writing to local Browser P2P Disk.
+   *
+   * Uses a bounded prefetch window (~`concurrency` chunks in memory) and verifies
+   * the full incremental SHA-256 digest before flushing the final chunk and closing.
+   */
+  public async streamFile(
+    record: FileRecord,
+    sink: DirectFileDownloadSink,
+    onProgress?: (progress: FileTransferProgress) => void,
+  ): Promise<void> {
+    const hash = record.sha256.toLowerCase();
+    if (this.closed) {
+      const err = new Error('File transfer engine is closed.');
+      await sink.abort(err).catch(() => {});
+      throw err;
+    }
+    if (this.activeControllers.has(hash)) {
+      const err = new Error('This file is already being fetched.');
+      await sink.abort(err).catch(() => {});
+      throw err;
+    }
+
+    if (record.sizeBytes === 0) {
+      if (hash !== EMPTY_SHA256_HEX) {
+        const err = new Error('File integrity check failed for empty file.');
+        await sink.abort(err).catch(() => {});
+        throw err;
+      }
+      await sink.close();
+      onProgress?.({
+        sha256: hash,
+        fileName: record.name,
+        status: 'completed',
+        bytesReceived: 0,
+        totalBytes: 0,
+        chunksReceived: 0,
+        totalChunks: 0,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    this.activeControllers.set(hash, controller);
+    const totalChunks = Math.ceil(record.sizeBytes / record.chunkSize);
+    let chunksReceived = 0;
+    let bytesReceived = 0;
+
+    const emit = (status: FileTransferProgress['status'], error?: string) => {
+      onProgress?.({
+        sha256: hash,
+        fileName: record.name,
+        status,
+        bytesReceived,
+        totalBytes: record.sizeBytes,
+        chunksReceived,
+        totalChunks,
+        ...(error ? { error } : {}),
+      });
+    };
+
+    const initialSeeders = this.getSeedersForHash(hash);
+    if (initialSeeders.length === 0) {
+      this.activeControllers.delete(hash);
+      const err = new Error('No online Space members are currently seeding this file.');
+      await sink.abort(err).catch(() => {});
+      emit('failed', err.message);
+      throw err;
+    }
+
+    emit('fetching');
+
+    const inFlight = new Map<number, Promise<Uint8Array>>();
+    const schedule = (idx: number) => {
+      if (idx >= totalChunks || inFlight.has(idx) || controller.signal.aborted) {
+        return;
+      }
+      const expectedLen = Math.min(record.chunkSize, record.sizeBytes - idx * record.chunkSize);
+      const promise = this.requestChunkWithRetry(
+        hash,
+        idx,
+        record.chunkSize,
+        expectedLen,
+        controller.signal,
+      );
+      // Prevent unhandled rejection if an earlier chunk fails first
+      promise.catch(() => {});
+      inFlight.set(idx, promise);
+    };
+
+    try {
+      const prefetchWindow = Math.min(this.concurrency, totalChunks);
+      for (let i = 0; i < prefetchWindow; i += 1) {
+        schedule(i);
+      }
+
+      const hasher = sha256.create();
+
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+        if (controller.signal.aborted) {
+          throw new Error('Transfer cancelled.');
+        }
+        const pendingChunk = inFlight.get(chunkIndex);
+        if (!pendingChunk) {
+          throw new Error(`Missing scheduled chunk ${chunkIndex}.`);
+        }
+        const chunkBytes = await pendingChunk;
+        inFlight.delete(chunkIndex);
+
+        if (controller.signal.aborted) {
+          throw new Error('Transfer cancelled.');
+        }
+
+        // Keep prefetch window filled ahead of the writer
+        schedule(chunkIndex + prefetchWindow);
+
+        hasher.update(chunkBytes);
+        chunksReceived += 1;
+        bytesReceived += chunkBytes.byteLength;
+
+        if (chunkIndex < totalChunks - 1) {
+          await sink.writeChunk(chunkBytes);
+          emit('fetching');
+        } else {
+          // Verify full SHA-256 BEFORE writing the final chunk so streaming downloads
+          // abort cleanly instead of finishing a corrupt file.
+          emit('verifying');
+          const actualSha256 = bytesToHex(hasher.digest()).toLowerCase();
+          if (actualSha256 !== hash) {
+            throw new Error('File integrity check failed (SHA-256 mismatch).');
+          }
+          await sink.writeChunk(chunkBytes);
+          await sink.close();
+          emit('completed');
+        }
+      }
+    } catch (err) {
+      controller.abort();
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      await sink.abort(normalized).catch(() => {});
+      if (normalized.message === 'Transfer cancelled.' || /aborted/i.test(normalized.message)) {
+        emit('cancelled');
+      } else {
+        emit('failed', normalized.message);
+      }
+      throw normalized;
+    } finally {
+      inFlight.clear();
       this.activeControllers.delete(hash);
     }
   }

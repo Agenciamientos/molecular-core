@@ -1,4 +1,5 @@
 export {
+  type DirectFileDownloadSink,
   FILES_CHUNK_REQ_TOPIC,
   FILES_CHUNK_RES_TOPIC,
   FILES_PRESENCE_TOPIC,

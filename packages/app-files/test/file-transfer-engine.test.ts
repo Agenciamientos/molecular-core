@@ -367,4 +367,134 @@ describe('SpaceFileTransferEngine (P2P Disk swarming & integrity)', () => {
     engineA.close();
     engineB.close();
   });
+
+  it('streamFile() streams ordered chunks directly to sink without writing to local storage', async () => {
+    const spaceDid = 'did:key:z6MkSpaceDirectStream';
+    const hub = new MockEphemeralHub();
+    const mesh = new MockP2pMesh();
+
+    const data = new Uint8Array(25_000).map((_, i) => (i * 13 + 5) & 0xff);
+    const expectedSha = await computeSha256Hex(data);
+    const record = makeFileRecord(expectedSha, data.byteLength, 4096);
+
+    const storageA = new MemoryFileStorage();
+    await storageA.putFile(spaceDid, expectedSha, data);
+    const storageB = new MemoryFileStorage();
+
+    const engineA = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageA,
+      ephemeral: hub.createChannel('peer-a'),
+      transport: mesh.createTransport('peer-a'),
+    });
+    const engineB = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageB,
+      ephemeral: hub.createChannel('peer-b'),
+      transport: mesh.createTransport('peer-b'),
+    });
+
+    await engineA.start();
+    await engineB.start();
+    await flushTicks();
+
+    const receivedChunks: Uint8Array[] = [];
+    let closed = false;
+    let aborted = false;
+    const statuses: string[] = [];
+
+    await engineB.streamFile(
+      record,
+      {
+        writeChunk: async (bytes) => {
+          receivedChunks.push(new Uint8Array(bytes));
+        },
+        close: async () => {
+          closed = true;
+        },
+        abort: async () => {
+          aborted = true;
+        },
+      },
+      (p) => statuses.push(p.status),
+    );
+
+    expect(closed).toBe(true);
+    expect(aborted).toBe(false);
+    expect(statuses[statuses.length - 1]).toBe('completed');
+    // Must NOT store anything in Browser P2P Disk
+    expect(await storageB.hasFile(spaceDid, expectedSha)).toBe(false);
+    expect(await storageB.getUsageBytes(spaceDid)).toBe(0);
+
+    // Reassembled bytes match byte-for-byte
+    const totalLen = receivedChunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const out = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const c of receivedChunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    expect(out).toEqual(data);
+
+    engineA.close();
+    engineB.close();
+  });
+
+  it('streamFile() aborts sink before writing the final chunk on SHA-256 mismatch', async () => {
+    const spaceDid = 'did:key:z6MkSpaceDirectStreamCorrupt';
+    const hub = new MockEphemeralHub();
+    const mesh = new MockP2pMesh();
+
+    const honestData = new Uint8Array(10_000).fill(7);
+    const expectedSha = await computeSha256Hex(honestData);
+    const corruptData = new Uint8Array(10_000).fill(8);
+    const record = makeFileRecord(expectedSha, honestData.byteLength, 4096); // 3 chunks
+
+    const storageA = new MemoryFileStorage();
+    await storageA.putFile(spaceDid, expectedSha, corruptData);
+    const storageB = new MemoryFileStorage();
+
+    const engineA = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageA,
+      ephemeral: hub.createChannel('peer-a'),
+      transport: mesh.createTransport('peer-a'),
+    });
+    const engineB = new SpaceFileTransferEngine({
+      spaceDid,
+      storage: storageB,
+      ephemeral: hub.createChannel('peer-b'),
+      transport: mesh.createTransport('peer-b'),
+    });
+
+    await engineA.start();
+    await engineB.start();
+    await flushTicks();
+
+    let chunksWritten = 0;
+    let closed = false;
+    let aborted = false;
+
+    await expect(
+      engineB.streamFile(record, {
+        writeChunk: async () => {
+          chunksWritten += 1;
+        },
+        close: async () => {
+          closed = true;
+        },
+        abort: async () => {
+          aborted = true;
+        },
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/i);
+
+    // Only the first 2 of 3 chunks should have been written; final chunk withheld on mismatch
+    expect(chunksWritten).toBe(2);
+    expect(closed).toBe(false);
+    expect(aborted).toBe(true);
+
+    engineA.close();
+    engineB.close();
+  });
 });
