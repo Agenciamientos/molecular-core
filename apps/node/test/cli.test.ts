@@ -10,6 +10,7 @@ import {
   randomBytes,
   toBase64Url,
 } from '@molecular/protocol';
+import { isCompanionNodeOnline } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { runNodeCli } from '../src/cli.js';
@@ -143,5 +144,86 @@ describe('molecular-node CLI', () => {
     });
     expect(code).toBe(1);
     expect(err.join('\n')).toContain('--url');
+  });
+
+  it('supports rename, verify (quarantining corrupt blobs + cleaning .tmp), and stale presence checks', async () => {
+    const dir = await makeTempDir();
+    const spaceDid = generateEd25519KeyPair().did;
+    const ks = buildKeystoreFromPairing({
+      serverUrl: 'https://app.molpub.online',
+      appBaseUrl: 'https://app.molpub.online',
+      deviceLabel: 'Old Box',
+      deviceSign: generateEd25519KeyPair(),
+      deviceX25519: generateX25519KeyPair(),
+      bundle: {
+        mode: 'sovereign-local',
+        spaceDid,
+        stewardDid: generateEd25519KeyPair().did,
+        stewardX25519PubKey: toBase64Url(generateX25519KeyPair().publicKey),
+        subdomain: 'alice',
+        billingAuthPrivateKey: toBase64Url(generateEd25519KeyPair().privateKey),
+        rootManifestEncryptionKey: toBase64Url(randomBytes(32)),
+        dropboxPrivateKey: toBase64Url(generateX25519KeyPair().privateKey),
+        historicalEpochKeys: { '1': toBase64Url(generateEpochKey()) },
+      },
+    });
+    await saveNodeKeystore(dir, ks);
+
+    // Rename device label
+    const renameOut: string[] = [];
+    expect(
+      await runNodeCli(['rename', 'Home', 'NAS', '--data-dir', dir, '--json'], {
+        stdout: (l) => renameOut.push(l),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(renameOut.join('\n'))).toMatchObject({
+      previousLabel: 'Old Box',
+      deviceLabel: 'Home NAS',
+    });
+
+    // Seed 1 valid blob, 1 corrupt blob, and 1 stale .tmp file
+    const storage = new FsFileStorage(path.join(dir, 'blobs'));
+    const goodBytes = new Uint8Array(1024).fill(5);
+    const goodHash = await computeSha256Hex(goodBytes);
+    await storage.putFile(spaceDid, goodHash, goodBytes);
+
+    const badHash = await computeSha256Hex(new Uint8Array(512).fill(9));
+    await storage.putFile(spaceDid, badHash, new Uint8Array(512).fill(1)); // corrupt content!
+    await fs.writeFile(path.join(storage.getSpaceDir(spaceDid), 'orphan.tmp'), 'partial');
+
+    const verifyOut: string[] = [];
+    const verifyCode = await runNodeCli(['verify', '--data-dir', dir, '--json'], {
+      stdout: (l) => verifyOut.push(l),
+    });
+    expect(verifyCode).toBe(1);
+    const report = JSON.parse(verifyOut.join('\n')) as {
+      cleanedTmp: number;
+      checked: number;
+      quarantined: Array<{ sha256: string }>;
+    };
+    expect(report.cleanedTmp).toBe(1);
+    expect(report.checked).toBe(2);
+    expect(report.quarantined.map((q) => q.sha256)).toEqual([badHash]);
+    expect(await storage.hasFile(spaceDid, goodHash)).toBe(true);
+    expect(await storage.hasFile(spaceDid, badHash)).toBe(false);
+
+    // Subsequent verify passes cleanly (exit 0)
+    expect(
+      await runNodeCli(['verify', '--data-dir', dir, '--json'], {
+        stdout: () => {},
+      }),
+    ).toBe(0);
+
+    // Staleness helper flags crashed nodes after 90s even if last state was 'online'
+    const now = Date.now();
+    expect(
+      isCompanionNodeOnline({ state: 'online', lastSeenAt: new Date(now - 30_000).toISOString() }, now),
+    ).toBe(true);
+    expect(
+      isCompanionNodeOnline({ state: 'online', lastSeenAt: new Date(now - 120_000).toISOString() }, now),
+    ).toBe(false);
+    expect(
+      isCompanionNodeOnline({ state: 'offline', lastSeenAt: new Date(now - 5_000).toISOString() }, now),
+    ).toBe(false);
   });
 });

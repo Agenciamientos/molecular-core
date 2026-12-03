@@ -124,6 +124,18 @@ export {
   submitGroupJoinRequest,
 } from './spaces/invites.js';
 
+// Companion Node presence & health status (Stage 12)
+export {
+  type CompanionNodeStatus,
+  CompanionNodeStatusSchema,
+  isCompanionNodeOnline,
+  NODE_OFFLINE_STALE_MS,
+  NODE_STATUS_APP_ID,
+  NODE_STATUS_TOPIC,
+  type NodeSpaceStatusSummary,
+  NodeSpaceStatusSummarySchema,
+} from './spaces/node-status.js';
+
 // External App UCAN Delegation SDK (Stage 7)
 export {
   type AppAuthorizationGrant,

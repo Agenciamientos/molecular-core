@@ -37,6 +37,7 @@ import {
   getKeystorePath,
   type LoadedNodeIdentity,
   loadNodeKeystore,
+  renameNodeKeystore,
   resolveDefaultDataDir,
   saveNodeKeystore,
 } from './keystore.js';
@@ -75,6 +76,12 @@ Commands:
 
   status
       Show local node identity, Space, categorized quotas, and local P2P Disk blob usage.
+
+  rename <newName>
+      Update this Companion Node's display label (synced to the Web UI on next start/heartbeat).
+
+  verify
+      Verify SHA-256 integrity of all local blobs and quarantine any corrupted files.
 
   config show
       Display categorized storage quotas and folder sync settings.
@@ -703,6 +710,26 @@ export async function runNodeCli(
       const localFiles = await storage.listFiles(identity.spaceDid);
       const usedBytes = localFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
 
+      const joinedGroups = await loadJoinedGroups(dataDir);
+      const groupSummaries = [];
+      for (const g of joinedGroups) {
+        const gCfg =
+          config.groups[g.spaceDid] ??
+          createDefaultGroupNodeConfig(config.syncRootDir, g.spaceDid, g.label);
+        const gBlobs = await storage.listFiles(g.spaceDid);
+        const gUsed = gBlobs.reduce((sum, f) => sum + f.sizeBytes, 0);
+        groupSummaries.push({
+          spaceDid: g.spaceDid,
+          label: gCfg.label,
+          role: g.role,
+          enabled: gCfg.enabled,
+          usedBlobBytes: gUsed,
+          quotaBytes: gCfg.quotas.filesBytes,
+          localBlobCount: gBlobs.length,
+          filesFolder: gCfg.folders.files.path,
+        });
+      }
+
       const summary = {
         paired: true,
         dataDir,
@@ -717,6 +744,7 @@ export async function runNodeCli(
         quotas: config.habitat.quotas,
         usedBlobBytes: usedBytes,
         localBlobCount: localFiles.length,
+        groups: groupSummaries,
       };
 
       if (asJson) {
@@ -727,6 +755,17 @@ export async function runNodeCli(
         stdout(`Space:        ${summary.spaceDid}${summary.subdomain ? ` (@${summary.subdomain})` : ''}`);
         stdout(`Files Quota:  ${formatBytes(summary.usedBlobBytes)} / ${formatBytes(summary.quotas.filesBytes)} (${summary.localBlobCount} blobs)`);
         stdout(`Docs Quota:   ${formatBytes(summary.quotas.docsBytes)}  |  Media: ${formatBytes(summary.quotas.mediaBytes)}  |  Space Memory: ${formatBytes(summary.quotas.recordsBytes)}`);
+        if (groupSummaries.length === 0) {
+          stdout('Groups:       none');
+        } else {
+          stdout(`Groups (${groupSummaries.length}):`);
+          for (const g of groupSummaries) {
+            const state = g.enabled ? g.role : `${g.role}, paused`;
+            stdout(
+              `  - ${g.label} [${state}]  ${formatBytes(g.usedBlobBytes)} / ${formatBytes(g.quotaBytes)} (${g.localBlobCount} blobs) -> ${g.filesFolder}`,
+            );
+          }
+        }
         stdout(`Data Dir:     ${summary.dataDir}`);
       }
       return 0;
@@ -971,6 +1010,60 @@ export async function runNodeCli(
         }
       }
       return 0;
+    }
+
+    if (command === 'rename') {
+      const nextLabel = positionals.slice(1).join(' ').trim();
+      if (!nextLabel) {
+        stderr('Usage: molecular-node rename <newName>');
+        return 1;
+      }
+      const existing = await loadNodeKeystore(dataDir);
+      if (!existing) {
+        stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
+        return 1;
+      }
+      const updated = await renameNodeKeystore(dataDir, nextLabel);
+      if (asJson) {
+        stdout(
+          JSON.stringify(
+            {
+              deviceDid: updated.deviceSign.did,
+              previousLabel: existing.deviceLabel,
+              deviceLabel: updated.deviceLabel,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        stdout(`Renamed Companion Node from "${existing.deviceLabel}" to "${updated.deviceLabel}".`);
+        stdout('Restart "molecular-node start" if currently running so the new name broadcasts immediately.');
+      }
+      return 0;
+    }
+
+    if (command === 'verify') {
+      const storage = new FsFileStorage(path.join(dataDir, 'blobs'));
+      const cleanedTmp = await storage.cleanupStaleTempFiles();
+      const report = await storage.verifyAllBlobs();
+      if (asJson) {
+        stdout(JSON.stringify({ cleanedTmp, ...report }, null, 2));
+      } else {
+        stdout(`Verified ${report.checked} blob(s).`);
+        if (cleanedTmp > 0) {
+          stdout(`Cleaned up ${cleanedTmp} orphaned temporary file(s).`);
+        }
+        if (report.quarantined.length === 0) {
+          stdout('All local blobs passed SHA-256 integrity checks.');
+        } else {
+          stderr(`Quarantined ${report.quarantined.length} corrupted blob(s):`);
+          for (const item of report.quarantined) {
+            stderr(`  - ${item.sha256} (${item.reason})`);
+          }
+        }
+      }
+      return report.quarantined.length > 0 ? 1 : 0;
     }
 
     if (command === 'start') {

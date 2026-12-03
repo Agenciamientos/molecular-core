@@ -11,11 +11,15 @@ import {
   type EphemeralChannel,
   type SyncTransport,
   toBase64Url,
+  utf8ToBytes,
 } from '@molecular/protocol';
 import {
   AuthChallengeResponseSchema,
   AuthVerifyResponseSchema,
   buildAuthChallengeMessage,
+  type CompanionNodeStatus,
+  NODE_STATUS_APP_ID,
+  NODE_STATUS_TOPIC,
   type RtcIceServerConfig,
   type RtcPeerConnectionFactory,
   ShimHttpClient,
@@ -182,6 +186,9 @@ export class MolecularNodeDaemon {
   private readonly relays: WebSocketRelaySyncShim[] = [];
   private readonly sessions = new Map<string, SpaceSyncSession>();
   private habitatSession: SpaceSyncSession | null = null;
+  private habitatEphemeral: EphemeralChannel | null = null;
+  private health: 'ok' | 'degraded' = 'ok';
+  private healthWarning: string | undefined;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private running = false;
 
@@ -272,12 +279,18 @@ export class MolecularNodeDaemon {
       this.configOverride?.habitat.quotas.filesBytes ??
       Math.min(this.identity.quotaBytes, activeConfig.habitat.quotas.filesBytes);
 
+    if (this.storage instanceof FsFileStorage) {
+      const cleanedTmp = await this.storage.cleanupStaleTempFiles().catch(() => 0);
+      if (cleanedTmp > 0) {
+        this.logger.warn(
+          `Cleaned up ${cleanedTmp} orphaned temporary blob file(s) from an interrupted write.`,
+        );
+      }
+    }
+
     const dbPath = path.join(this.dataDir, 'willow.db');
     const payloadsDir = path.join(this.dataDir, 'payloads');
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db = await this.openCheckedDatabase(dbPath);
 
     // 1. Start Habitat session
     let habitatSyncTx: SyncTransport;
@@ -295,6 +308,7 @@ export class MolecularNodeDaemon {
       habitatSyncTx = await relay.connect([this.identity.spaceDid]);
       habitatEphemeral = relay.createEphemeralChannel(this.identity.spaceDid);
     }
+    this.habitatEphemeral = habitatEphemeral;
 
     this.habitatSession = new SpaceSyncSession({
       dataDir: this.dataDir,
@@ -409,9 +423,99 @@ export class MolecularNodeDaemon {
     }
 
     this.running = true;
+    await this.publishNodeStatus('online', true);
     this.logger.info(
       `Started node "${this.identity.deviceLabel}" (${this.identity.deviceSign.did}) syncing ${this.sessions.size} Space(s).`,
     );
+  }
+
+  private async openCheckedDatabase(dbPath: string): Promise<DatabaseSync> {
+    const openFresh = () => {
+      const conn = new DatabaseSync(dbPath);
+      conn.exec('PRAGMA journal_mode = WAL;');
+      conn.exec('PRAGMA synchronous = NORMAL;');
+      conn.exec('PRAGMA busy_timeout = 5000;');
+      return conn;
+    };
+
+    let db: DatabaseSync | null = null;
+    try {
+      db = openFresh();
+      const row = db.prepare('PRAGMA quick_check;').get() as { quick_check?: string } | undefined;
+      if (row?.quick_check !== 'ok') {
+        throw new Error(`SQLite quick_check returned "${row?.quick_check ?? 'unknown'}".`);
+      }
+      return db;
+    } catch (err) {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+      const suffix = new Date().toISOString().replace(/[:.]/g, '-');
+      const quarantinePath = `${dbPath}.corrupt.${suffix}`;
+      await fs.rename(dbPath, quarantinePath).catch(() => {});
+      await fs.unlink(`${dbPath}-wal`).catch(() => {});
+      await fs.unlink(`${dbPath}-shm`).catch(() => {});
+      this.health = 'degraded';
+      this.healthWarning =
+        'Local metadata database was corrupted and rebuilt from server sync. Run "molecular-node verify" to check blobs.';
+      this.logger.warn(
+        `Corrupted willow.db detected (${err instanceof Error ? err.message : String(err)}); quarantined to ${quarantinePath} and rebuilding from server sync.`,
+      );
+      return openFresh();
+    }
+  }
+
+  public async publishNodeStatus(
+    state: 'online' | 'offline',
+    persistToHabitat: boolean,
+  ): Promise<CompanionNodeStatus | null> {
+    if (!this.habitatSession) {
+      return null;
+    }
+    try {
+      const snapshot = await this.getStatus();
+      const spaces = snapshot.spaces.map((s) => ({
+        spaceDid: s.spaceDid,
+        label: s.label,
+        kind: s.kind,
+        usedBytes: s.usedBlobBytes,
+        quotaBytes: s.quotaBytes,
+        blobCount: s.localBlobCount,
+        snapshotCount: s.snapshotCount,
+      }));
+      const payload: CompanionNodeStatus = {
+        v: 1,
+        deviceDid: this.identity.deviceSign.did,
+        deviceLabel: this.identity.deviceLabel,
+        state,
+        health: this.health,
+        ...(this.healthWarning ? { healthWarning: this.healthWarning } : {}),
+        lastSeenAt: new Date().toISOString(),
+        totalUsedBytes: spaces.reduce((sum, s) => sum + s.usedBytes, 0),
+        totalQuotaBytes: spaces.reduce((sum, s) => sum + s.quotaBytes, 0),
+        totalBlobCount: spaces.reduce((sum, s) => sum + s.blobCount, 0),
+        totalSnapshotCount: spaces.reduce((sum, s) => sum + s.snapshotCount, 0),
+        spaces,
+      };
+
+      if (this.habitatEphemeral) {
+        await this.habitatEphemeral
+          .publish(NODE_STATUS_TOPIC, utf8ToBytes(JSON.stringify(payload)))
+          .catch(() => {});
+      }
+
+      if (persistToHabitat && this.habitatSession.client) {
+        await this.habitatSession.client
+          .putAppJson(NODE_STATUS_APP_ID, this.identity.deviceSign.did, payload, 'private')
+          .catch(() => {});
+        await this.habitatSession.pushAndAnnounce().catch(() => {});
+      }
+      return payload;
+    } catch {
+      return null;
+    }
   }
 
   public async runSyncCycle(): Promise<void> {
@@ -438,6 +542,7 @@ export class MolecularNodeDaemon {
     for (const session of this.sessions.values()) {
       await session.periodicRefresh();
     }
+    await this.publishNodeStatus('online', true);
   }
 
   public async getStatus(): Promise<NodeDaemonStatus> {
@@ -479,11 +584,14 @@ export class MolecularNodeDaemon {
       this.syncTimer = null;
     }
 
+    await this.publishNodeStatus('offline', true);
+
     for (const session of this.sessions.values()) {
       await session.stop().catch(() => {});
     }
     this.sessions.clear();
     this.habitatSession = null;
+    this.habitatEphemeral = null;
 
     for (const relay of this.relays) {
       await relay.disconnect().catch(() => {});

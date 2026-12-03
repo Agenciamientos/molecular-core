@@ -259,4 +259,96 @@ export class FsFileStorage implements LocalFileStorage {
   public async clearSpace(spaceDid: string): Promise<void> {
     await fs.rm(this.getSpaceDir(spaceDid), { recursive: true, force: true });
   }
+
+  /**
+   * Removes orphaned `*.tmp` files left behind by interrupted writes (e.g. SIGKILL or power loss).
+   */
+  public async cleanupStaleTempFiles(): Promise<number> {
+    let removed = 0;
+    let spaceDirs: string[];
+    try {
+      spaceDirs = await fs.readdir(this.rootDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return 0;
+      }
+      throw err;
+    }
+
+    for (const dirName of spaceDirs) {
+      const fullDir = path.join(this.rootDir, dirName);
+      let entries: string[];
+      try {
+        entries = await fs.readdir(fullDir);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (name.endsWith('.tmp')) {
+          await fs.unlink(path.join(fullDir, name)).catch(() => {});
+          removed += 1;
+        }
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Streams and verifies SHA-256 of every blob stored on disk across all Spaces.
+   * Any corrupted blob is removed immediately so this node never serves poison chunks
+   * to peers and can re-fetch a clean copy from healthy peers.
+   */
+  public async verifyAllBlobs(): Promise<{
+    checked: number;
+    quarantined: Array<{ spaceDir: string; sha256: string; reason: string }>;
+  }> {
+    let checked = 0;
+    const quarantined: Array<{ spaceDir: string; sha256: string; reason: string }> = [];
+    let spaceDirs: string[];
+    try {
+      spaceDirs = await fs.readdir(this.rootDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { checked: 0, quarantined: [] };
+      }
+      throw err;
+    }
+
+    for (const spaceDirName of spaceDirs) {
+      const fullSpaceDir = path.join(this.rootDir, spaceDirName);
+      let entries: string[];
+      try {
+        entries = await fs.readdir(fullSpaceDir);
+      } catch {
+        continue;
+      }
+      for (const name of entries) {
+        if (!SHA256_RE.test(name)) {
+          continue;
+        }
+        const blobPath = path.join(fullSpaceDir, name);
+        checked += 1;
+        try {
+          const actual = await computeStreamSha256Hex(blobPath);
+          if (actual !== name) {
+            await fs.unlink(blobPath).catch(() => {});
+            quarantined.push({
+              spaceDir: spaceDirName,
+              sha256: name,
+              reason: `SHA-256 mismatch (got ${actual.slice(0, 12)}…)`,
+            });
+          }
+        } catch (err) {
+          await fs.unlink(blobPath).catch(() => {});
+          quarantined.push({
+            spaceDir: spaceDirName,
+            sha256: name,
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    return { checked, quarantined };
+  }
 }

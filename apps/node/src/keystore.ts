@@ -180,6 +180,25 @@ export async function loadNodeKeystore(dataDir: string): Promise<LoadedNodeIdent
   return decodeNodeKeystore(NodeKeystoreSchema.parse(parsed));
 }
 
+export async function renameNodeKeystore(
+  dataDir: string,
+  newLabel: string,
+): Promise<NodeKeystoreData> {
+  const trimmed = newLabel.trim();
+  if (!trimmed || trimmed.length > 120) {
+    throw new Error('Device name must be between 1 and 120 characters.');
+  }
+  const targetPath = getKeystorePath(dataDir);
+  const rawText = await fs.readFile(targetPath, 'utf8');
+  const existing = NodeKeystoreSchema.parse(JSON.parse(rawText) as unknown);
+  const updated: NodeKeystoreData = {
+    ...existing,
+    deviceLabel: trimmed,
+  };
+  await saveNodeKeystore(dataDir, updated);
+  return updated;
+}
+
 export function deriveEd25519PublicKeyFromPrivate(privateKey: Uint8Array): Uint8Array {
   return ed25519KeyPairFromPrivateKey(privateKey).publicKey;
 }
