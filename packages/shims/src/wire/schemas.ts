@@ -475,6 +475,8 @@ export const DevicePairingRequestSchema = z.object({
   x: z.string().min(32).max(128),
   /** Human-readable device label. */
   l: z.string().min(1).max(120),
+  /** Requested pairing scope ('full' for browsers, 'companion-node' for scoped CLI nodes). */
+  s: z.enum(['full', 'companion-node']).optional(),
 });
 export type DevicePairingRequest = z.infer<typeof DevicePairingRequestSchema>;
 
@@ -493,9 +495,10 @@ export const DevicePairingBundleSchema = z.object({
   stewardDid: DidKeySchema,
   stewardX25519PubKey: z.string().min(1),
   subdomain: z.string().nullable(),
-  billingAuthPrivateKey: z.string().min(1),
+  billingAuthPrivateKey: z.string().min(1).optional(),
   rootManifestEncryptionKey: z.string().min(1),
-  dropboxPrivateKey: z.string().min(1),
+  dropboxPrivateKey: z.string().min(1).optional(),
+  capability: CapabilityTokenSchema.optional(),
   historicalEpochKeys: z.record(z.string(), z.string().min(1)),
   createdAt: z.string().datetime(),
 });

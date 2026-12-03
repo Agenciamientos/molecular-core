@@ -1,12 +1,19 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
+import { FeedApp } from '@molecular/app-feed';
 import { computeSha256Hex } from '@molecular/app-files';
+import { INBOX_APP_ID, type InboxMessageRecord } from '@molecular/app-inbox';
+import { SpaceClient } from '@molecular/core';
+import { createNodeWillowSpaceStore } from '@molecular/core/node';
 import {
+  buildGroupMemberCapabilities,
   generateEd25519KeyPair,
   generateEpochKey,
   generateX25519KeyPair,
+  issueCapabilityToken,
   randomBytes,
   toBase64Url,
 } from '@molecular/protocol';
@@ -15,6 +22,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { runNodeCli } from '../src/cli.js';
 import { FsFileStorage } from '../src/fs-file-storage.js';
+import { saveJoinedGroup } from '../src/groups-store.js';
 import { buildKeystoreFromPairing, saveNodeKeystore } from '../src/keystore.js';
 
 const tempDirs: string[] = [];
@@ -225,5 +233,163 @@ describe('molecular-node CLI', () => {
     expect(
       isCompanionNodeOnline({ state: 'offline', lastSeenAt: new Date(now - 5_000).toISOString() }, now),
     ).toBe(false);
+  });
+
+  it('lists and shows synced Habitat Inbox messages and Group Discussion chats read-only', async () => {
+    const dir = await makeTempDir();
+    const deviceSign = generateEd25519KeyPair();
+    const deviceX25519 = generateX25519KeyPair();
+    const spaceKey = generateEd25519KeyPair();
+    const stewardKey = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const billingKey = generateEd25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+    const groupSpaceKey = generateEd25519KeyPair();
+
+    const db = new DatabaseSync(path.join(dir, 'willow.db'));
+    const payloadsDir = path.join(dir, 'payloads');
+    const habHandle = createNodeWillowSpaceStore({
+      spaceDid: spaceKey.did,
+      db,
+      payloadsRootDir: payloadsDir,
+      defaultSigner: deviceSign,
+    });
+    const habClient = await SpaceClient.createSpace({
+      store: habHandle.store,
+      spaceKeyPair: spaceKey,
+      initialSteward: deviceSign,
+      initialStewardX25519: deviceX25519,
+      dropboxKeyPair: dropboxKey,
+      initialApps: [
+        {
+          appId: INBOX_APP_ID,
+          schemaUri: 'https://molecular.spec/apps/inbox/message/v1',
+          visibility: ['private'],
+          allowedRoles: ['steward'],
+        },
+      ],
+    });
+    const msg: InboxMessageRecord = {
+      id: 'mail-1001',
+      threadId: 'thread-1',
+      senderDid: null,
+      senderName: 'Alice',
+      subject: 'Project Check-in',
+      body: 'Hello from the storefront!',
+      read: false,
+      archived: false,
+      receivedAt: '2026-12-03T12:00:00.000Z',
+    };
+    await habClient.putAppJson(INBOX_APP_ID, msg.id, msg, 'private');
+    const habEpochs = await habClient.exportUnlockedEpochKeys();
+    const encodedHabEpochs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(habEpochs)) {
+      encodedHabEpochs[k] = toBase64Url(v);
+    }
+    await habHandle.store.close();
+
+    const grpHandle = createNodeWillowSpaceStore({
+      spaceDid: groupSpaceKey.did,
+      db,
+      payloadsRootDir: payloadsDir,
+      defaultSigner: deviceSign,
+    });
+    const grpClient = await SpaceClient.createSpace({
+      store: grpHandle.store,
+      spaceKeyPair: groupSpaceKey,
+      initialSteward: deviceSign,
+      initialStewardX25519: deviceX25519,
+      dropboxKeyPair: generateX25519KeyPair(),
+      initialApps: [
+        {
+          appId: 'group-feed',
+          schemaUri: 'https://molecular.spec/apps/feed/post/v1',
+          visibility: ['private'],
+          allowedRoles: ['steward', 'member'],
+        },
+      ],
+    });
+    const feed = new FeedApp({ space: grpClient, appId: 'group-feed', mode: 'private' });
+    await feed.post({ text: 'Welcome to Study Group!', authorLabel: 'Guillermo' });
+    const grpEpochs = await grpClient.exportUnlockedEpochKeys();
+    const encodedGrpEpochs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(grpEpochs)) {
+      encodedGrpEpochs[k] = toBase64Url(v);
+    }
+    await grpHandle.store.close();
+    db.close();
+
+    await saveNodeKeystore(
+      dir,
+      buildKeystoreFromPairing({
+        serverUrl: 'https://app.molpub.online',
+        appBaseUrl: 'https://app.molpub.online',
+        deviceLabel: 'Reader Node',
+        deviceSign,
+        deviceX25519,
+        bundle: {
+          mode: 'sovereign-local',
+          spaceDid: spaceKey.did,
+          stewardDid: stewardKey.did,
+          stewardX25519PubKey: toBase64Url(stewardX25519.publicKey),
+          subdomain: 'reader',
+          billingAuthPrivateKey: toBase64Url(billingKey.privateKey),
+          rootManifestEncryptionKey: toBase64Url(randomBytes(32)),
+          dropboxPrivateKey: toBase64Url(dropboxKey.privateKey),
+          historicalEpochKeys: encodedHabEpochs,
+        },
+      }),
+    );
+
+    const groupCap = issueCapabilityToken({
+      spaceDid: groupSpaceKey.did,
+      issuer: deviceSign,
+      audienceDid: deviceSign.did,
+      caps: buildGroupMemberCapabilities({ memberDid: deviceSign.did, preset: 'contributor' }),
+    });
+    await saveJoinedGroup(dir, {
+      spaceDid: groupSpaceKey.did,
+      label: 'Study Group',
+      role: 'member',
+      actorMode: 'device',
+      capability: groupCap,
+      joinedAt: new Date().toISOString(),
+      historicalEpochKeys: encodedGrpEpochs,
+    });
+
+    const inboxListOut: string[] = [];
+    expect(
+      await runNodeCli(['inbox', 'list', '--data-dir', dir, '--json'], {
+        stdout: (l) => inboxListOut.push(l),
+      }),
+    ).toBe(0);
+    const listedMsgs = JSON.parse(inboxListOut.join('\n')) as InboxMessageRecord[];
+    expect(listedMsgs).toHaveLength(1);
+    expect(listedMsgs[0]!.subject).toBe('Project Check-in');
+
+    const inboxShowOut: string[] = [];
+    expect(
+      await runNodeCli(['inbox', 'show', 'mail-1001', '--data-dir', dir], {
+        stdout: (l) => inboxShowOut.push(l),
+      }),
+    ).toBe(0);
+    expect(inboxShowOut.join('\n')).toContain('Hello from the storefront!');
+
+    const chatsListOut: string[] = [];
+    expect(
+      await runNodeCli(['chats', 'list', '--data-dir', dir, '--json'], {
+        stdout: (l) => chatsListOut.push(l),
+      }),
+    ).toBe(0);
+    const listedGroups = JSON.parse(chatsListOut.join('\n')) as Array<{ label: string; messageCount: number }>;
+    expect(listedGroups[0]).toMatchObject({ label: 'Study Group', messageCount: 1 });
+
+    const chatsShowOut: string[] = [];
+    expect(
+      await runNodeCli(['chats', 'show', 'Study Group', '--data-dir', dir], {
+        stdout: (l) => chatsShowOut.push(l),
+      }),
+    ).toBe(0);
+    expect(chatsShowOut.join('\n')).toContain('Welcome to Study Group!');
   });
 });

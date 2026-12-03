@@ -22,7 +22,9 @@
   },
   "dependencies": {
     "@molecular/app-docs": "*",
+    "@molecular/app-feed": "*",
     "@molecular/app-files": "*",
+    "@molecular/app-inbox": "*",
     "@molecular/core": "*",
     "@molecular/protocol": "*",
     "@molecular/shims": "*",

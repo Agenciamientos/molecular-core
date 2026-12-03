@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -39,8 +40,12 @@ function sanitizeSpaceDirName(spaceDid: string): string {
 }
 
 /**
- * Links or copies a content-addressed blob to a target working-tree path and
+ * Materializes a content-addressed blob to a target working-tree path and
  * marks it read-only (0444) so it cannot be accidentally mutated.
+ *
+ * Prefers a zero-space Copy-on-Write reflink (`COPYFILE_FICLONE_FORCE`) on
+ * Btrfs/XFS so even a forced `chmod +w` cannot mutate the shared blob; falls
+ * back to a hardlink on ext4/tmpfs or a full copy across filesystems.
  */
 export async function materializeReadOnlyFile(
   blobPath: string,
@@ -49,13 +54,17 @@ export async function materializeReadOnlyFile(
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   await fs.unlink(targetPath).catch(() => {});
   try {
-    await fs.link(blobPath, targetPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EXDEV' || code === 'EPERM' || code === 'EACCES') {
-      await fs.copyFile(blobPath, targetPath);
-    } else {
-      throw err;
+    await fs.copyFile(blobPath, targetPath, fsSync.constants.COPYFILE_FICLONE_FORCE);
+  } catch {
+    try {
+      await fs.link(blobPath, targetPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'EACCES') {
+        await fs.copyFile(blobPath, targetPath);
+      } else {
+        throw err;
+      }
     }
   }
   await fs.chmod(targetPath, 0o444).catch(() => {});

@@ -52,6 +52,7 @@ export function createNodePairingSession(options: {
     d: deviceSign.did,
     x: toBase64Url(deviceX25519.publicKey),
     l: deviceLabel,
+    s: 'companion-node',
   });
   const pairingUrl = `${appBaseUrl}/settings/security#pair=${pairingCode}`;
 

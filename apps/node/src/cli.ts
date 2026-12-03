@@ -1,11 +1,14 @@
 #!/usr/bin/env node
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { FeedApp } from '@molecular/app-feed';
 import { DEFAULT_FILES_APP_ID, FilesApp } from '@molecular/app-files';
+import { InboxApp } from '@molecular/app-inbox';
 import { SpaceClient } from '@molecular/core';
 import { createNodeWillowSpaceStore } from '@molecular/core/node';
 import { renderTerminalQr, toBase64Url } from '@molecular/protocol';
@@ -25,6 +28,11 @@ import {
 import { MolecularNodeDaemon, type MolecularNodeDaemonOptions } from './daemon.js';
 import { fileRecordToRelativePath, FolderSyncEngine } from './folder-sync.js';
 import { FsFileStorage } from './fs-file-storage.js';
+import {
+  assertNotRunningAsRoot,
+  checkFilePermissionsStrict,
+  detectExternalSyncMarkers,
+} from './fs-safety.js';
 import {
   joinGroupFromInviteInput,
   loadJoinedGroups,
@@ -63,16 +71,21 @@ Usage:
   molecular-node <command> [subcommand] [options]
 
 Global Options:
-  --data-dir <dir>   Local node data directory (default: $MOLECULAR_NODE_DATA_DIR or ~/.local/share/molecular-node)
-  --json             Emit raw JSON output
-  -h, --help         Show this help message
+  --data-dir <dir>         Local node data directory (default: $MOLECULAR_NODE_DATA_DIR or ~/.local/share/molecular-node)
+  --passphrase-file <path> Read keystore encryption passphrase from file (or set MOLECULAR_NODE_PASSPHRASE)
+  --allow-root             Allow running as root (UID 0) — not recommended
+  --json                   Emit raw JSON output
+  -h, --help               Show this help message
 
 Commands:
   ui
       Launch the interactive Terminal UI (TUI) to manage quotas, folder sync modes, and snapshots.
 
-  pair --url <serverUrl> [--app-url <webUrl>] [--label <name>] [--quota-gb <n>] [--timeout-sec <n>] [--no-qr]
+  pair --url <serverUrl> [--app-url <webUrl>] [--label <name>] [--quota-gb <n>] [--timeout-sec <n>] [--no-qr] [--encrypt-keystore]
       Pair this node as an authorized device using a terminal QR code, clickable browser link, and 6-digit PIN.
+
+  keystore encrypt|decrypt [--passphrase-file <path>]
+      Encrypt an existing plaintext keystore.json at rest (scrypt + AES-256-GCM) or decrypt it back.
 
   status
       Show local node identity, Space, categorized quotas, and local P2P Disk blob usage.
@@ -89,7 +102,7 @@ Commands:
   config set-quota --category files|docs|media|records (--gb <n> | --mb <n>) [--scope habitat|<spaceDid>]
       Update storage quota for a specific category.
 
-  config set-mode --category files|docs|media --mode protected|receive-only|two-way [--scope habitat|<spaceDid>] [--enable|--disable]
+  config set-mode --category files|docs|media --mode protected|receive-only|two-way [--scope habitat|<spaceDid>] [--enable|--disable] [--yes]
       Update sync mode (default: protected, read-only 0444) for a category folder.
 
   spaces list
@@ -133,6 +146,18 @@ Commands:
 
   rm <relativePath> [--space <spaceDid>] [--force]
       Explicitly delete a file from the Space (blob remains in retained snapshots until pruned).
+
+  inbox list [--unread] [--archived] [--limit <n>]
+      List synced Habitat Inbox messages from local storage (read-only).
+
+  inbox show <messageId>
+      Display a single synced Habitat Inbox message (read-only).
+
+  chats list
+      List joined Group Spaces and their local discussion message counts (read-only).
+
+  chats show <spaceDidOrSlug> [--limit <n>]
+      Display recent messages from a joined Group Space discussion (read-only).
 
   start [--quota-gb <n>] [--no-webrtc] [--sync-interval-sec <n>]
       Start the headless P2P sync & seeding daemon (Ctrl+C / SIGTERM to stop).
@@ -281,6 +306,79 @@ async function withLocalSpaceContext<T>(
   }
 }
 
+const GROUP_FEED_APP_ID = 'group-feed' as const;
+
+async function withReadOnlySpaceClient<T>(
+  dataDir: string,
+  identity: LoadedNodeIdentity,
+  requestedSpaceDid: string | undefined,
+  fn: (ctx: { spaceDid: string; spaceClient: SpaceClient }) => Promise<T>,
+): Promise<T> {
+  const spec = await resolveTargetSpaceSpec(dataDir, identity, requestedSpaceDid);
+  const db = new DatabaseSync(path.join(dataDir, 'willow.db'));
+  db.exec('PRAGMA busy_timeout = 5000;');
+  const handle = createNodeWillowSpaceStore({
+    spaceDid: spec.spaceDid,
+    db,
+    payloadsRootDir: path.join(dataDir, 'payloads'),
+    defaultSigner: spec.actorSign,
+  });
+  try {
+    const spaceClient = new SpaceClient({
+      store: handle.store,
+      actor: spec.actorSign,
+      actorX25519: spec.actorX25519,
+      ...(spec.historicalEpochKeys ? { preloadedEpochKeys: spec.historicalEpochKeys } : {}),
+    });
+    await spaceClient.loadState();
+    return await fn({ spaceDid: spec.spaceDid, spaceClient });
+  } finally {
+    await handle.store.close().catch(() => {});
+    db.close();
+  }
+}
+
+async function resolveKeystorePassphrase(
+  passphraseFile: string | undefined,
+  env: NodeJS.ProcessEnv,
+  stderr: (line: string) => void,
+): Promise<string | undefined> {
+  if (passphraseFile) {
+    const resolved = path.resolve(passphraseFile);
+    const permCheck = await checkFilePermissionsStrict(resolved).catch(() => ({
+      ok: true as const,
+    }));
+    if (!permCheck.ok) {
+      stderr(
+        `WARN: Passphrase file "${resolved}" has permissive mode ${permCheck.modeOctal}. Restrict it with: chmod 600 "${resolved}"`,
+      );
+    }
+    const raw = await fs.readFile(resolved, 'utf8');
+    const trimmed = raw.replace(/\r?\n$/, '');
+    if (!trimmed) {
+      throw new Error(`Passphrase file "${resolved}" is empty.`);
+    }
+    return trimmed;
+  }
+  const fromEnv = env.MOLECULAR_NODE_PASSPHRASE;
+  if (fromEnv && fromEnv.length > 0) {
+    return fromEnv;
+  }
+  const credDir = env.CREDENTIALS_DIRECTORY?.trim();
+  if (credDir) {
+    try {
+      const credRaw = await fs.readFile(path.join(credDir, 'molecular-passphrase'), 'utf8');
+      const trimmed = credRaw.replace(/\r?\n$/, '');
+      if (trimmed) {
+        return trimmed;
+      }
+    } catch {
+      // Credential file not present
+    }
+  }
+  return undefined;
+}
+
 export async function runNodeCli(
   argv: string[],
   runtime: NodeCliRuntimeOptions = {},
@@ -317,9 +415,16 @@ export async function runNodeCli(
         overwrite: { type: 'boolean', default: false },
         tier: { type: 'string' },
         force: { type: 'boolean', default: false },
+        'allow-root': { type: 'boolean', default: false },
+        'passphrase-file': { type: 'string' },
+        'encrypt-keystore': { type: 'boolean', default: false },
+        yes: { type: 'boolean', short: 'y', default: false },
         'ttl-sec': { type: 'string' },
         space: { type: 'string' },
         note: { type: 'string' },
+        unread: { type: 'boolean', default: false },
+        archived: { type: 'boolean', default: false },
+        limit: { type: 'string' },
       },
     });
   } catch (err) {
@@ -343,13 +448,62 @@ export async function runNodeCli(
   const command = positionals[0];
 
   try {
+    assertNotRunningAsRoot({ allowRoot: Boolean(values['allow-root']), env });
+    const permCheck = await checkFilePermissionsStrict(getKeystorePath(dataDir)).catch(() => ({
+      ok: true as const,
+    }));
+    if (!permCheck.ok) {
+      stderr(
+        `WARN: Keystore "${getKeystorePath(dataDir)}" has permissive mode ${permCheck.modeOctal}. Restrict it with: chmod 600 "${getKeystorePath(dataDir)}"`,
+      );
+    }
+    const passphrase = await resolveKeystorePassphrase(
+      values['passphrase-file'] as string | undefined,
+      env,
+      stderr,
+    );
+
     if (command === 'ui') {
       return await runNodeTui({
         dataDir,
+        passphrase,
         input: runtime.stdin,
         output: runtime.tuiOutput,
         clearScreen: !runtime.tuiOutput,
       });
+    }
+
+    if (command === 'keystore') {
+      const sub = positionals[1];
+      if (sub !== 'encrypt' && sub !== 'decrypt') {
+        stderr('Usage: molecular-node keystore <encrypt|decrypt> [--passphrase-file <path>]');
+        return 1;
+      }
+      if (!passphrase) {
+        stderr('Provide --passphrase-file <path> or set MOLECULAR_NODE_PASSPHRASE.');
+        return 1;
+      }
+      const existing = await loadNodeKeystore(dataDir, { passphrase });
+      if (!existing) {
+        stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
+        return 1;
+      }
+      if (sub === 'encrypt') {
+        const savedPath = await saveNodeKeystore(dataDir, existing.raw, { passphrase });
+        if (asJson) {
+          stdout(JSON.stringify({ ok: true, encrypted: true, keystorePath: savedPath }, null, 2));
+        } else {
+          stdout(`Encrypted keystore at ${savedPath} (scrypt + AES-256-GCM).`);
+        }
+        return 0;
+      }
+      const savedPath = await saveNodeKeystore(dataDir, existing.raw);
+      if (asJson) {
+        stdout(JSON.stringify({ ok: true, encrypted: false, keystorePath: savedPath }, null, 2));
+      } else {
+        stdout(`Decrypted keystore to plaintext (0600) at ${savedPath}.`);
+      }
+      return 0;
     }
 
     if (command === 'config') {
@@ -399,6 +553,12 @@ export async function runNodeCli(
           return 1;
         }
         const syncMode = FolderSyncModeSchema.parse(values.mode);
+        if (syncMode === 'two-way' && !values.yes && !values.force) {
+          stderr(
+            'WARNING: "two-way" mode propagates local deletions to the Space (and all Group members) and disables 0444 read-only protection. Pass --yes to confirm.',
+          );
+          return 1;
+        }
         const enabled = values.disable ? false : values.enable ? true : undefined;
         config = setNodeFolderMode(config, scope, rawCat, syncMode, enabled);
         await saveNodeConfig(dataDir, config);
@@ -416,7 +576,7 @@ export async function runNodeCli(
 
     if (command === 'snapshots') {
       const sub = positionals[1] ?? 'list';
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -505,7 +665,7 @@ export async function runNodeCli(
         stderr(`Unknown locks subcommand: "${sub}". Expected "list".`);
         return 1;
       }
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -533,7 +693,7 @@ export async function runNodeCli(
         stderr('Missing <relativePath>.');
         return 1;
       }
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -564,7 +724,7 @@ export async function runNodeCli(
         stderr('Missing <relativePath>.');
         return 1;
       }
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -600,7 +760,7 @@ export async function runNodeCli(
         stderr('Missing <relativePath>.');
         return 1;
       }
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -620,6 +780,10 @@ export async function runNodeCli(
     }
 
     if (command === 'pair') {
+      if (values['encrypt-keystore'] && !passphrase) {
+        stderr('--encrypt-keystore requires --passphrase-file <path> or MOLECULAR_NODE_PASSPHRASE.');
+        return 1;
+      }
       const serverUrl = (values.url as string | undefined) ?? env.MOLECULAR_SERVER_URL;
       if (!serverUrl) {
         stderr('Missing required --url <serverUrl> (or $MOLECULAR_SERVER_URL).');
@@ -668,7 +832,9 @@ export async function runNodeCli(
         quotaBytes,
       });
 
-      const savedPath = await saveNodeKeystore(dataDir, keystoreData);
+      const savedPath = await saveNodeKeystore(dataDir, keystoreData, {
+        ...(values['encrypt-keystore'] || passphrase ? { passphrase } : {}),
+      });
 
       if (asJson) {
         stdout(
@@ -694,7 +860,7 @@ export async function runNodeCli(
     }
 
     if (command === 'status') {
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       const config = await loadNodeConfig(dataDir);
       if (!identity) {
         if (asJson) {
@@ -777,7 +943,7 @@ export async function runNodeCli(
         stderr(`Unknown spaces subcommand: "${subcommand}". Expected "list".`);
         return 1;
       }
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -834,7 +1000,7 @@ export async function runNodeCli(
 
     if (command === 'groups') {
       const subcommand = positionals[1] ?? 'list';
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -966,7 +1132,7 @@ export async function runNodeCli(
 
     if (command === 'files') {
       const subcommand = positionals[1] ?? 'list';
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
@@ -1018,12 +1184,12 @@ export async function runNodeCli(
         stderr('Usage: molecular-node rename <newName>');
         return 1;
       }
-      const existing = await loadNodeKeystore(dataDir);
+      const existing = await loadNodeKeystore(dataDir, { passphrase });
       if (!existing) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;
       }
-      const updated = await renameNodeKeystore(dataDir, nextLabel);
+      const updated = await renameNodeKeystore(dataDir, nextLabel, { passphrase });
       if (asJson) {
         stdout(
           JSON.stringify(
@@ -1066,8 +1232,201 @@ export async function runNodeCli(
       return report.quarantined.length > 0 ? 1 : 0;
     }
 
+    if (command === 'inbox') {
+      const sub = positionals[1] ?? 'list';
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
+      if (!identity) {
+        stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
+        return 1;
+      }
+
+      if (sub === 'list') {
+        const limitRaw = parsePositiveNumber(values.limit as string | undefined, '--limit');
+        const limit = limitRaw !== undefined ? Math.floor(limitRaw) : 20;
+        const messages = await withReadOnlySpaceClient(
+          dataDir,
+          identity,
+          identity.spaceDid,
+          async ({ spaceClient }) => {
+            const inboxApp = new InboxApp(spaceClient);
+            return inboxApp.listMessages({
+              unreadOnly: Boolean(values.unread),
+              includeArchived: Boolean(values.archived),
+            });
+          },
+        );
+        const sliced = messages.slice(0, limit);
+        if (asJson) {
+          stdout(JSON.stringify(sliced, null, 2));
+        } else if (sliced.length === 0) {
+          stdout('No synced Inbox messages found in local storage.');
+        } else {
+          for (const msg of sliced) {
+            const state = msg.read ? 'READ  ' : 'UNREAD';
+            const sender = msg.author?.handle
+              ? `@${msg.author.handle}`
+              : msg.senderName || msg.senderDid?.slice(0, 18) || 'Guest';
+            stdout(`[${state}] ${msg.id}  ${msg.receivedAt}  ${sender}  —  ${msg.subject}`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'show') {
+        const messageId = positionals[2];
+        if (!messageId) {
+          stderr('Usage: molecular-node inbox show <messageId>');
+          return 1;
+        }
+        const msg = await withReadOnlySpaceClient(
+          dataDir,
+          identity,
+          identity.spaceDid,
+          async ({ spaceClient }) => {
+            const inboxApp = new InboxApp(spaceClient);
+            return inboxApp.getMessage(messageId);
+          },
+        );
+        if (!msg) {
+          stderr(`Inbox message "${messageId}" not found.`);
+          return 1;
+        }
+        if (asJson) {
+          stdout(JSON.stringify(msg, null, 2));
+        } else {
+          const sender = msg.author?.handle
+            ? `@${msg.author.handle}`
+            : msg.senderName || msg.senderDid || 'Guest';
+          stdout(`ID:       ${msg.id}`);
+          stdout(`Subject:  ${msg.subject}`);
+          stdout(`From:     ${sender}`);
+          stdout(`Received: ${msg.receivedAt}`);
+          stdout(`Status:   ${msg.read ? 'read' : 'unread'}${msg.archived ? ' (archived)' : ''}`);
+          if (msg.replyTo) {
+            stdout(
+              `Reply-To: ${msg.replyTo.kind === 'molecular' ? msg.replyTo.spaceDid : msg.replyTo.contact}`,
+            );
+          }
+          stdout('');
+          stdout(msg.body);
+        }
+        return 0;
+      }
+
+      stderr(`Unknown inbox subcommand: "${sub}". Expected list or show.`);
+      return 1;
+    }
+
+    if (command === 'chats') {
+      const sub = positionals[1] ?? 'list';
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
+      if (!identity) {
+        stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
+        return 1;
+      }
+      const groups = await loadJoinedGroups(dataDir);
+      const config = await loadNodeConfig(dataDir);
+
+      if (sub === 'list') {
+        const rows: Array<{
+          spaceDid: string;
+          label: string;
+          slug: string;
+          messageCount: number;
+          lastMessageAt: string | null;
+        }> = [];
+        for (const g of groups) {
+          const cfg = config.groups[g.spaceDid];
+          const posts = await withReadOnlySpaceClient(
+            dataDir,
+            identity,
+            g.spaceDid,
+            async ({ spaceClient }) => {
+              const feed = new FeedApp({
+                space: spaceClient,
+                appId: GROUP_FEED_APP_ID,
+                mode: 'private',
+              });
+              return feed.listPosts({ reverse: true });
+            },
+          );
+          rows.push({
+            spaceDid: g.spaceDid,
+            label: g.label,
+            slug: cfg?.slug ?? g.label,
+            messageCount: posts.length,
+            lastMessageAt: posts[0]?.createdAt ?? null,
+          });
+        }
+        if (asJson) {
+          stdout(JSON.stringify(rows, null, 2));
+        } else if (rows.length === 0) {
+          stdout('No joined Group Spaces. Join one with "molecular-node groups join <invite>".');
+        } else {
+          for (const row of rows) {
+            const last = row.lastMessageAt ? `last: ${row.lastMessageAt}` : 'no messages';
+            stdout(`${row.label} (${row.slug})  [${row.messageCount} msgs, ${last}]  ${row.spaceDid}`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'show') {
+        const target = positionals[2];
+        if (!target) {
+          stderr('Usage: molecular-node chats show <spaceDidOrSlug> [--limit <n>]');
+          return 1;
+        }
+        const matched = groups.find(
+          (g) =>
+            g.spaceDid === target ||
+            config.groups[g.spaceDid]?.slug === target ||
+            g.label.toLowerCase() === target.toLowerCase(),
+        );
+        if (!matched) {
+          stderr(`Group Space "${target}" not found. Run "molecular-node chats list".`);
+          return 1;
+        }
+        const limitRaw = parsePositiveNumber(values.limit as string | undefined, '--limit');
+        const limit = limitRaw !== undefined ? Math.floor(limitRaw) : 30;
+        const posts = await withReadOnlySpaceClient(
+          dataDir,
+          identity,
+          matched.spaceDid,
+          async ({ spaceClient }) => {
+            const feed = new FeedApp({
+              space: spaceClient,
+              appId: GROUP_FEED_APP_ID,
+              mode: 'private',
+            });
+            return feed.listPosts({ reverse: true, limit });
+          },
+        );
+        const chronological = [...posts].reverse();
+        if (asJson) {
+          stdout(JSON.stringify({ spaceDid: matched.spaceDid, label: matched.label, messages: chronological }, null, 2));
+        } else if (chronological.length === 0) {
+          stdout(`No synced discussion messages in "${matched.label}" yet.`);
+        } else {
+          stdout(`Group: ${matched.label} (${matched.spaceDid})`);
+          stdout('');
+          for (const post of chronological) {
+            const author = post.author?.handle
+              ? `@${post.author.handle}`
+              : post.authorLabel || post.authorDid.slice(0, 18);
+            const heading = post.title ? `[${post.title}] ` : '';
+            stdout(`${post.createdAt}  ${author}: ${heading}${post.text}`);
+          }
+        }
+        return 0;
+      }
+
+      stderr(`Unknown chats subcommand: "${sub}". Expected list or show.`);
+      return 1;
+    }
+
     if (command === 'start') {
-      const identity = await loadNodeKeystore(dataDir);
+      const identity = await loadNodeKeystore(dataDir, { passphrase });
       if (!identity) {
         stderr('Node is not paired. Run "molecular-node pair --url <serverUrl>" first.');
         return 1;

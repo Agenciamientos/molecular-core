@@ -25,10 +25,34 @@ Environment=NODE_ENV=production
 # Environment=MOLECULAR_NODE_DATA_DIR=%h/.local/share/molecular-node
 # Environment=MOLECULAR_NODE_SYNC_DIR=%h/Molecular
 
-# Hardening
+# Optional: encrypted keystore.json passphrase via systemd credentials (recommended for headless hosts)
+# LoadCredential=molecular-passphrase:%h/.config/molecular-node/passphrase.txt
+
+# Filesystem & privilege hardening
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+# Grant write access ONLY to dataDir and syncRootDir:
+ReadWritePaths=%h/.local/share/molecular-node %h/Molecular
 UMask=0077
+
+# Kernel, capability & network-family hardening
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# Resource bounds (limits DoS / OOM blast radius)
+MemoryMax=512M
 
 [Install]
 WantedBy=default.target

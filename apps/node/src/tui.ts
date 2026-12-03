@@ -29,6 +29,7 @@ import { SnapshotManager } from './snapshots.js';
 
 export interface RunNodeTuiOptions {
   dataDir: string;
+  passphrase?: string;
   input?: Readable;
   output?: Writable;
   clearScreen?: boolean;
@@ -165,7 +166,7 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
   };
   try {
     let config = await loadNodeConfig(options.dataDir);
-    let identity = await loadNodeKeystore(options.dataDir);
+    let identity = await loadNodeKeystore(options.dataDir, { passphrase: options.passphrase });
     const storage = new FsFileStorage(path.join(options.dataDir, 'blobs'));
     const snapshots = new SnapshotManager(path.join(options.dataDir, 'snapshots'), storage);
 
@@ -346,6 +347,14 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
           message = 'Cancelled.';
           continue;
         }
+        if (selected.enabled && selected.mode === 'two-way') {
+          write('  WARNING: two-way mode deletes files from the Space (and all Group members) if deleted locally, and disables 0444 protection.');
+          const confirm = (await ask('  Confirm two-way mode? [y/N]: '))?.trim().toLowerCase() ?? '';
+          if (confirm !== 'y' && confirm !== 'yes') {
+            message = 'Cancelled.';
+            continue;
+          }
+        }
         config = setNodeFolderMode(config, scope, cat, selected.mode, selected.enabled);
         await saveNodeConfig(options.dataDir, config);
         message = selected.enabled
@@ -461,8 +470,8 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
             httpClient: options.httpClient,
             quotaBytes: config.habitat.quotas.filesBytes,
           });
-          await saveNodeKeystore(options.dataDir, keystoreData);
-          identity = await loadNodeKeystore(options.dataDir);
+          await saveNodeKeystore(options.dataDir, keystoreData, { passphrase: options.passphrase });
+          identity = await loadNodeKeystore(options.dataDir, { passphrase: options.passphrase });
           message = `Paired successfully as "${keystoreData.deviceLabel}" (${keystoreData.deviceSign.did}).`;
         } catch (err) {
           message = `Pairing failed: ${err instanceof Error ? err.message : String(err)}`;

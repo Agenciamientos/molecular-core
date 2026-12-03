@@ -77,11 +77,23 @@ export {
 } from './folder-sync.js';
 export { computeStreamSha256Hex, FsFileStorage } from './fs-file-storage.js';
 export {
+  assertNotRunningAsRoot,
+  assertRealPathInsideRoot,
+  checkFilePermissionsStrict,
+  detectExternalSyncMarkers,
+  EXTERNAL_SYNC_MARKERS,
+} from './fs-safety.js';
+export {
   buildKeystoreFromPairing,
   decodeNodeKeystore,
+  decryptNodeKeystoreData,
   DEFAULT_NODE_QUOTA_BYTES,
   deriveEd25519PublicKeyFromPrivate,
+  type EncryptedNodeKeystoreData,
+  EncryptedNodeKeystoreSchema,
+  encryptNodeKeystoreData,
   getKeystorePath,
+  KeystorePassphraseRequiredError,
   type LoadedNodeIdentity,
   loadNodeKeystore,
   type NodeKeystoreData,

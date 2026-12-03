@@ -7,6 +7,7 @@ import type { FileRecord, FilesApp } from '@molecular/app-files';
 
 import type { FolderSyncMode } from './config.js';
 import { computeStreamSha256Hex, type FsFileStorage } from './fs-file-storage.js';
+import { assertRealPathInsideRoot } from './fs-safety.js';
 import type { FileLockManager } from './locks.js';
 import { materializeReadOnlyFile, type SnapshotEntry } from './snapshots.js';
 
@@ -209,12 +210,12 @@ export class FolderSyncEngine {
     return entries;
   }
 
-  private resolveSafePath(relativePath: string): { normalized: string; fullPath: string } {
+  private async resolveSafePath(
+    relativePath: string,
+  ): Promise<{ normalized: string; fullPath: string }> {
     const normalized = normalizeRelativePath(relativePath);
     const fullPath = path.resolve(this.folderPath, normalized);
-    if (fullPath !== this.folderPath && !fullPath.startsWith(`${this.folderPath}${path.sep}`)) {
-      throw new Error(`Path "${relativePath}" escapes sync folder.`);
-    }
+    await assertRealPathInsideRoot(this.folderPath, fullPath);
     return { normalized, fullPath };
   }
 
@@ -246,11 +247,18 @@ export class FolderSyncEngine {
 
       for (const rel of onDisk) {
         const existing = this.tracked.get(rel);
+        const { fullPath } = await this.resolveSafePath(rel);
+        const stat = await fs.stat(fullPath);
         if (existing && !existing.locallyDeleted) {
+          if (this.syncMode === 'protected' && !existing.unlocked && stat.size !== existing.sizeBytes) {
+            this.onError?.(
+              new Error(
+                `Protected file "${rel}" changed size on disk without unlock (expected ${existing.sizeBytes} bytes, got ${stat.size}). Run "molecular-node verify" to check blob integrity.`,
+              ),
+            );
+          }
           continue;
         }
-        const { fullPath } = this.resolveSafePath(rel);
-        const stat = await fs.stat(fullPath);
         const sha256 = await computeStreamSha256Hex(fullPath);
 
         // Adopt already-indexed Space files across daemon restarts without duplicating FileRecords
@@ -368,13 +376,13 @@ export class FolderSyncEngine {
         continue;
       }
 
-      const { fullPath } = this.resolveSafePath(rel);
+      const { fullPath } = await this.resolveSafePath(rel);
       const blobPath = this.storage.getBlobPath(this.spaceDid, hash);
 
       if (existing?.unlocked) {
         // Conflict: file is unlocked locally while a new remote version arrived
         const conflictRel = buildConflictFileName(rel, this.deviceLabel);
-        const { fullPath: conflictFull } = this.resolveSafePath(conflictRel);
+        const { fullPath: conflictFull } = await this.resolveSafePath(conflictRel);
         await materializeReadOnlyFile(blobPath, conflictFull);
         conflicts.push(conflictRel);
         continue;
@@ -411,10 +419,17 @@ export class FolderSyncEngine {
     relativePath: string,
     options: { force?: boolean; ttlSeconds?: number; watchForAutoCommit?: boolean } = {},
   ): Promise<TrackedSyncFile> {
-    const { normalized, fullPath } = this.resolveSafePath(relativePath);
+    const { normalized, fullPath } = await this.resolveSafePath(relativePath);
     const item = this.tracked.get(normalized);
     if (!item || item.locallyDeleted) {
       throw new Error(`Tracked file "${normalized}" is not present locally.`);
+    }
+
+    const currentSha256 = await computeStreamSha256Hex(fullPath);
+    if (currentSha256 !== item.sha256.toLowerCase()) {
+      throw new Error(
+        `Protected file "${normalized}" failed integrity check before unlock (expected ${item.sha256}, got ${currentSha256}). Run "molecular-node verify" to inspect/quarantine corrupted blobs.`,
+      );
     }
 
     await this.locks.acquireLock({
@@ -443,7 +458,7 @@ export class FolderSyncEngine {
   public async commitUnlockedFile(
     relativePath: string,
   ): Promise<{ changed: boolean; file: TrackedSyncFile }> {
-    const { normalized, fullPath } = this.resolveSafePath(relativePath);
+    const { normalized, fullPath } = await this.resolveSafePath(relativePath);
     const item = this.tracked.get(normalized);
     if (!item || !item.unlocked) {
       throw new Error(`File "${normalized}" is not currently unlocked.`);
@@ -490,7 +505,7 @@ export class FolderSyncEngine {
     relativePath: string,
     options: { force?: boolean } = {},
   ): Promise<void> {
-    const { normalized, fullPath } = this.resolveSafePath(relativePath);
+    const { normalized, fullPath } = await this.resolveSafePath(relativePath);
     const item = this.tracked.get(normalized);
     if (!item) {
       throw new Error(`Tracked file "${normalized}" not found.`);

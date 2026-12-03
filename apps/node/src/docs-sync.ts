@@ -6,6 +6,7 @@ import path from 'node:path';
 import type { DocRecord, DocsApp } from '@molecular/app-docs';
 
 import type { FolderSyncMode } from './config.js';
+import { assertRealPathInsideRoot } from './fs-safety.js';
 
 const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt']);
 
@@ -45,6 +46,28 @@ function sanitizeTitleForFilename(title: string): string {
 export function docRecordToRelativePath(doc: Pick<DocRecord, 'folder' | 'title'>): string {
   const fileName = sanitizeTitleForFilename(doc.title);
   return doc.folder ? `${doc.folder}/${fileName}` : fileName;
+}
+
+function disambiguateRelativePath(rel: string, docId: string): string {
+  const ext = path.extname(rel);
+  const base = ext ? rel.slice(0, -ext.length) : rel;
+  const suffix = docId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8) || 'dup';
+  return `${base} (${suffix})${ext}`;
+}
+
+export function buildDocPathMap(docs: ReadonlyArray<Pick<DocRecord, 'id' | 'folder' | 'title'>>): Map<string, string> {
+  const byDocId = new Map<string, string>();
+  const usedPaths = new Map<string, string>();
+  for (const doc of docs) {
+    let rel = docRecordToRelativePath(doc);
+    const owner = usedPaths.get(rel);
+    if (owner && owner !== doc.id) {
+      rel = disambiguateRelativePath(rel, doc.id);
+    }
+    usedPaths.set(rel, doc.id);
+    byDocId.set(doc.id, rel);
+  }
+  return byDocId;
 }
 
 export function relativePathToDocMeta(relativePath: string): { folder?: string; title: string } {
@@ -115,11 +138,9 @@ export class DocsSyncEngine {
     return [...this.tracked.values()];
   }
 
-  private resolveSafePath(relativePath: string): string {
+  private async resolveSafePath(relativePath: string): Promise<string> {
     const fullPath = path.resolve(this.folderPath, relativePath);
-    if (fullPath !== this.folderPath && !fullPath.startsWith(`${this.folderPath}${path.sep}`)) {
-      throw new Error(`Unsafe doc path "${relativePath}".`);
-    }
+    await assertRealPathInsideRoot(this.folderPath, fullPath);
     return fullPath;
   }
 
@@ -130,12 +151,13 @@ export class DocsSyncEngine {
   public async syncRemoteToLocal(): Promise<{ written: string[]; skippedQuota: string[] }> {
     await fs.mkdir(this.folderPath, { recursive: true });
     const docs = await this.docsApp.listDocs();
+    const pathByDocId = buildDocPathMap(docs);
     const written: string[] = [];
     const skippedQuota: string[] = [];
     let totalBytes = 0;
 
     for (const doc of docs) {
-      const rel = docRecordToRelativePath(doc);
+      const rel = pathByDocId.get(doc.id) ?? docRecordToRelativePath(doc);
       const bodyBytes = Buffer.byteLength(doc.body, 'utf8');
       if (totalBytes + bodyBytes > this.quotaBytes) {
         skippedQuota.push(rel);
@@ -149,8 +171,10 @@ export class DocsSyncEngine {
         continue;
       }
 
-      const fullPath = this.resolveSafePath(rel);
+      const fullPath = await this.resolveSafePath(rel);
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
+
+      await this.backupLocalFileIfDifferent(rel, fullPath, hash);
 
       // Ensure writable before updating if previously protected
       await fs.chmod(fullPath, 0o644).catch(() => {});
@@ -185,13 +209,14 @@ export class DocsSyncEngine {
     await fs.mkdir(this.folderPath, { recursive: true });
     const files = await walkTextFilesRecursive(this.folderPath);
     const remoteDocs = await this.docsApp.listDocs();
+    const pathByDocId = buildDocPathMap(remoteDocs);
     const remoteByPath = new Map<string, DocRecord>();
     for (const d of remoteDocs) {
-      remoteByPath.set(docRecordToRelativePath(d), d);
+      remoteByPath.set(pathByDocId.get(d.id) ?? docRecordToRelativePath(d), d);
     }
 
     for (const rel of files) {
-      const fullPath = this.resolveSafePath(rel);
+      const fullPath = await this.resolveSafePath(rel);
       const body = await fs.readFile(fullPath, 'utf8');
       const hash = sha256Text(body);
       const existing = this.tracked.get(rel);
@@ -259,5 +284,44 @@ export class DocsSyncEngine {
     }
 
     return { created, updated };
+  }
+
+  private async backupLocalFileIfDifferent(
+    relativePath: string,
+    fullPath: string,
+    incomingHash: string,
+  ): Promise<void> {
+    let existingBody: string;
+    try {
+      existingBody = await fs.readFile(fullPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+      throw err;
+    }
+
+    if (sha256Text(existingBody) === incomingHash) {
+      return;
+    }
+
+    const backupRoot = path.join(this.folderPath, '.molecular-doc-backups');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupPath = path.join(backupRoot, `${relativePath}.${stamp}.bak`);
+    await assertRealPathInsideRoot(this.folderPath, backupPath);
+    await fs.mkdir(path.dirname(backupPath), { recursive: true });
+    await fs.writeFile(backupPath, existingBody, 'utf8');
+
+    // Keep at most 5 backups per relativePath
+    const backupDir = path.dirname(backupPath);
+    const basePrefix = `${path.basename(relativePath)}.`;
+    const entries = await fs.readdir(backupDir).catch(() => [] as string[]);
+    const matching = entries
+      .filter((name) => name.startsWith(basePrefix) && name.endsWith('.bak'))
+      .sort()
+      .reverse();
+    for (const old of matching.slice(5)) {
+      await fs.unlink(path.join(backupDir, old)).catch(() => {});
+    }
   }
 }

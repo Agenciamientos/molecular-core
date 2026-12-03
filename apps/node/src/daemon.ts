@@ -36,12 +36,13 @@ import {
 import type { DocsSyncEngine } from './docs-sync.js';
 import type { FolderSyncEngine } from './folder-sync.js';
 import { FsFileStorage } from './fs-file-storage.js';
+import { checkFilePermissionsStrict, detectExternalSyncMarkers } from './fs-safety.js';
 import {
   type JoinedGroupCredential,
   loadJoinedGroups,
   resolveGroupActorKeys,
 } from './groups-store.js';
-import type { LoadedNodeIdentity } from './keystore.js';
+import { getKeystorePath, type LoadedNodeIdentity } from './keystore.js';
 import type { FileLockManager } from './locks.js';
 import type { SnapshotManager } from './snapshots.js';
 import { type SpaceSessionStatus, SpaceSyncSession } from './space-session.js';
@@ -255,6 +256,8 @@ export class MolecularNodeDaemon {
     }
 
     await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await this.checkLocalSafety();
+    await this.checkLowDiskSpace();
     let activeConfig = this.configOverride ?? (await loadNodeConfig(this.dataDir));
     const joinedGroups = this.joinedGroupsOverride ?? (await loadJoinedGroups(this.dataDir));
 
@@ -273,6 +276,8 @@ export class MolecularNodeDaemon {
     if (configDirty && !this.configOverride) {
       await saveNodeConfig(this.dataDir, activeConfig);
     }
+
+    await this.warnIfExternalSyncFolders(activeConfig);
 
     const habitatQuotaBytes =
       this.quotaBytesOverride ??
@@ -298,7 +303,22 @@ export class MolecularNodeDaemon {
 
     if (this.syncTransportOverride) {
       habitatSyncTx = this.syncTransportOverride;
-    } else {
+    } else if (this.identity.capability) {
+      const relay = new WebSocketRelaySyncShim({
+        httpClient: this.httpClient,
+        ...(this.webSocketFactory ? { webSocketFactory: this.webSocketFactory } : {}),
+      });
+      this.relays.push(relay);
+      habitatSyncTx = await relay.connectWithCapability({
+        spaceDid: this.identity.spaceDid,
+        capability: this.identity.capability,
+        actor: this.identity.deviceSign,
+      });
+      habitatEphemeral = relay.createEphemeralChannel(this.identity.spaceDid);
+    } else if (this.identity.billingAuthKey) {
+      this.logger.warn(
+        'Keystore uses legacy full-access Habitat auth without a scoped UCAN. Re-pair this node to restrict it to read-only website/inbox + write files/docs.',
+      );
       await authenticateNodeWithServer(this.httpClient, this.identity.billingAuthKey);
       const relay = new WebSocketRelaySyncShim({
         httpClient: this.httpClient,
@@ -307,6 +327,8 @@ export class MolecularNodeDaemon {
       this.relays.push(relay);
       habitatSyncTx = await relay.connect([this.identity.spaceDid]);
       habitatEphemeral = relay.createEphemeralChannel(this.identity.spaceDid);
+    } else {
+      throw new Error('Node keystore has neither a scoped capability nor a billingAuthKey.');
     }
     this.habitatEphemeral = habitatEphemeral;
 
@@ -321,6 +343,7 @@ export class MolecularNodeDaemon {
       actorX25519: this.identity.deviceX25519,
       deviceLabel: this.identity.deviceLabel,
       historicalEpochKeys: this.identity.historicalEpochKeys,
+      ...(this.identity.capability ? { capability: this.identity.capability } : {}),
       filesQuotaBytes: habitatQuotaBytes,
       docsQuotaBytes: activeConfig.habitat.quotas.docsBytes,
       filesFolder: activeConfig.habitat.folders.files,
@@ -608,5 +631,64 @@ export class MolecularNodeDaemon {
     }
 
     this.logger.info('Node daemon stopped.');
+  }
+
+  private async checkLowDiskSpace(): Promise<void> {
+    const LOW_DISK_THRESHOLD_BYTES = 512 * 1024 * 1024; // 512 MiB
+    try {
+      const stat = await fs.statfs(this.dataDir);
+      const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+      if (Number.isFinite(freeBytes) && freeBytes < LOW_DISK_THRESHOLD_BYTES) {
+        const freeMb = Math.round(freeBytes / (1024 * 1024));
+        const msg = `Low free disk space on ${this.dataDir}: ${freeMb} MiB remaining (< 512 MiB).`;
+        this.logger.warn(msg);
+        if (this.health === 'ok') {
+          this.health = 'degraded';
+          this.healthWarning = msg;
+        }
+      }
+    } catch {
+      // Ignore if fs.statfs is unavailable on this platform/filesystem
+    }
+  }
+
+  private async checkLocalSafety(): Promise<void> {
+    for (const sensitivePath of [
+      getKeystorePath(this.dataDir),
+      path.join(this.dataDir, 'groups.json'),
+    ]) {
+      const check = await checkFilePermissionsStrict(sensitivePath).catch(() => ({ ok: true as const }));
+      if (!check.ok) {
+        this.logger.warn(
+          `Sensitive file "${sensitivePath}" has permissive mode ${check.modeOctal}. Restrict it with: chmod 600 "${sensitivePath}"`,
+        );
+      }
+    }
+  }
+
+  private async warnIfExternalSyncFolders(config: NodeConfig): Promise<void> {
+    const foldersToCheck: string[] = [
+      config.syncRootDir,
+      config.habitat.folders.files.path,
+      config.habitat.folders.docs.path,
+      config.habitat.folders.media.path,
+    ];
+    for (const group of Object.values(config.groups)) {
+      if (!group.enabled) continue;
+      foldersToCheck.push(group.folders.files.path, group.folders.docs.path);
+    }
+
+    const checked = new Set<string>();
+    for (const dir of foldersToCheck) {
+      const resolved = path.resolve(dir);
+      if (checked.has(resolved)) continue;
+      checked.add(resolved);
+      const markers = await detectExternalSyncMarkers(resolved);
+      if (markers.length > 0) {
+        this.logger.warn(
+          `Folder "${resolved}" contains external sync markers (${markers.join(', ')}). Running multiple sync tools on the same folder can cause file corruption or delete loops.`,
+        );
+      }
+    }
   }
 }

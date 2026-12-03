@@ -435,11 +435,16 @@ export class SpaceSyncSession {
       const activeHashes = this.folderSyncEngine
         ? this.folderSyncEngine.getActiveSeedingHashes()
         : new Set((await this.options.storage.listFiles(this.spaceDid)).map((f) => f.sha256));
-      await this.snapshotManager.pruneBlobsAndSnapshots({
+      const pruned = await this.snapshotManager.pruneBlobsAndSnapshots({
         spaceDid: this.spaceDid,
         activeHashes,
         quotaBytes: this.options.filesQuotaBytes,
       });
+      if (pruned.prunedSnapshots.length > 0) {
+        this.options.logger.warn(
+          `[${this.label}] Pruned ${pruned.prunedSnapshots.length} snapshot(s) due to quota pressure (${pruned.prunedSnapshots.join(', ')}). Increase quota to retain recovery history.`,
+        );
+      }
     }
 
     if (publishedLocalChanges) {
