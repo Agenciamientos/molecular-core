@@ -22,8 +22,8 @@ import {
 } from '@molecular/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createDefaultNodeConfig } from '../src/config.js';
-import { MolecularNodeDaemon } from '../src/daemon.js';
+import { createDefaultNodeConfig, GIB, saveNodeConfig, setNodeCategoryQuota } from '../src/config.js';
+import { MolecularNodeDaemon, readLocalDaemonStatus } from '../src/daemon.js';
 import { buildKeystoreFromPairing, decodeNodeKeystore } from '../src/keystore.js';
 
 const tempDirs: string[] = [];
@@ -350,7 +350,48 @@ describe('MolecularNodeDaemon', () => {
     const status2 = await daemon2.getStatus();
     expect(status2.localBlobCount).toBe(1);
     expect(status2.indexedFileCount).toBe(2);
+
+    // Local runtime status reports running, and a second concurrent daemon is rejected
+    const runtimeRunning = await readLocalDaemonStatus(dataDir);
+    expect(runtimeRunning.running).toBe(true);
+    expect(runtimeRunning.pid).toBe(process.pid);
+
+    const duplicateDaemon = new MolecularNodeDaemon({
+      dataDir,
+      identity,
+      config: nodeConfig,
+      syncTransportOverride: nodeSyncTx2,
+      enableWebRtc: false,
+      syncIntervalMs: 0,
+      logger: silentLogger,
+    });
+    await expect(duplicateDaemon.start()).rejects.toThrow(/already running/i);
+
     await daemon2.stop();
+    const runtimeStopped = await readLocalDaemonStatus(dataDir);
+    expect(runtimeStopped.running).toBe(false);
+
+    // Raising quota in config.json above identity.quotaBytes is honored (not capped by Math.min)
+    const raisedCfg = setNodeCategoryQuota(
+      createDefaultNodeConfig(path.join(dataDir, 'sync-root')),
+      'habitat',
+      'files',
+      50 * GIB,
+    );
+    await saveNodeConfig(dataDir, raisedCfg);
+    const daemon3 = new MolecularNodeDaemon({
+      dataDir,
+      identity,
+      syncTransportOverride: nodeSyncTx2,
+      enableWebRtc: false,
+      syncIntervalMs: 0,
+      logger: silentLogger,
+    });
+    await daemon3.start();
+    const status3 = await daemon3.getStatus();
+    expect(status3.quotaBytes).toBe(50 * GIB);
+    await daemon3.stop();
+
     unsubEmptyPeer();
   });
 });

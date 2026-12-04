@@ -98,6 +98,31 @@ describe('DocsSyncEngine (Text/Markdown Only, LWW + Echo Prevention)', () => {
     const allDocs = await docsApp.listDocs();
     expect(allDocs.map((d) => d.title).sort()).toEqual(['Journal', 'Welcome']);
 
+    // 4. Local deletion in two-way mode deletes the remote doc
+    await fs.unlink(path.join(docsDir, 'Journal.md'));
+    const deleteScan = await engine.scanLocalFolder();
+    expect(deleteScan.deleted).toEqual(['Journal.md']);
+    expect((await docsApp.listDocs()).map((d) => d.title)).toEqual(['Welcome']);
+
+    // 5. Remote deletion removes the local file in two-way mode
+    await docsApp.deleteDoc(remoteDoc.id);
+    const pullAfterDelete = await engine.syncRemoteToLocal();
+    expect(pullAfterDelete.removed).toEqual(['Guides/Welcome.md']);
+    await expect(fs.access(welcomePath)).rejects.toThrow();
+
+    // 6. Outbound quota enforcement skips files that exceed quotaBytes
+    const smallQuotaEngine = new DocsSyncEngine({
+      folderPath: docsDir,
+      syncMode: 'two-way',
+      quotaBytes: 32,
+      deviceLabel: 'Linux Node',
+      docsApp,
+    });
+    await fs.writeFile(path.join(docsDir, 'TooBig.md'), 'x'.repeat(128), 'utf8');
+    const quotaScan = await smallQuotaEngine.scanLocalFolder();
+    expect(quotaScan.skippedQuota).toEqual(['TooBig.md']);
+    expect(quotaScan.created).toEqual([]);
+
     await store.close();
   });
 });

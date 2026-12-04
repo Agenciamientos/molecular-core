@@ -25,7 +25,11 @@ import {
   setNodeFolderMode,
   StorageCategorySchema,
 } from './config.js';
-import { MolecularNodeDaemon, type MolecularNodeDaemonOptions } from './daemon.js';
+import {
+  MolecularNodeDaemon,
+  type MolecularNodeDaemonOptions,
+  readLocalDaemonStatus,
+} from './daemon.js';
 import { fileRecordToRelativePath, FolderSyncEngine } from './folder-sync.js';
 import { FsFileStorage } from './fs-file-storage.js';
 import {
@@ -99,10 +103,10 @@ Commands:
   config show
       Display categorized storage quotas and folder sync settings.
 
-  config set-quota --category files|docs|media|records (--gb <n> | --mb <n>) [--scope habitat|<spaceDid>]
+  config set-quota --category files|docs (--gb <n> | --mb <n>) [--scope habitat|<spaceDid>]
       Update storage quota for a specific category.
 
-  config set-mode --category files|docs|media --mode protected|receive-only|two-way [--scope habitat|<spaceDid>] [--enable|--disable] [--yes]
+  config set-mode --category files|docs --mode protected|receive-only|two-way [--scope habitat|<spaceDid>] [--enable|--disable] [--yes]
       Update sync mode (default: protected, read-only 0444) for a category folder.
 
   spaces list
@@ -295,7 +299,7 @@ async function withLocalSpaceContext<T>(
       autoCommitDebounceMs: spec.config.locks.autoCommitDebounceMs,
     });
     try {
-      await folderSync.syncRemoteToLocal();
+      await folderSync.hydrateTrackedFromRemote();
       return await fn({ spaceDid: spec.spaceDid, filesApp, locks, storage, snapshots, folderSync });
     } finally {
       folderSync.close();
@@ -518,8 +522,6 @@ export async function runNodeCli(
           stdout('Habitat Quotas:');
           stdout(`  Files:        ${formatBytes(config.habitat.quotas.filesBytes)} [${config.habitat.folders.files.enabled ? config.habitat.folders.files.syncMode : 'disabled'}] -> ${config.habitat.folders.files.path}`);
           stdout(`  Docs:         ${formatBytes(config.habitat.quotas.docsBytes)} [${config.habitat.folders.docs.enabled ? config.habitat.folders.docs.syncMode : 'disabled'}] -> ${config.habitat.folders.docs.path}`);
-          stdout(`  Media:        ${formatBytes(config.habitat.quotas.mediaBytes)} [${config.habitat.folders.media.enabled ? config.habitat.folders.media.syncMode : 'disabled'}] -> ${config.habitat.folders.media.path}`);
-          stdout(`  Space Memory: ${formatBytes(config.habitat.quotas.recordsBytes)}`);
           stdout(`Snapshots:      ${config.snapshots.retainHourly}h / ${config.snapshots.retainDaily}d / ${config.snapshots.retainWeekly}w`);
         }
         return 0;
@@ -548,8 +550,8 @@ export async function runNodeCli(
       if (sub === 'set-mode') {
         const scope = (values.scope as string | undefined) ?? 'habitat';
         const rawCat = values.category as string | undefined;
-        if (rawCat !== 'files' && rawCat !== 'docs' && rawCat !== 'media') {
-          stderr('Invalid --category: expected files, docs, or media.');
+        if (rawCat !== 'files' && rawCat !== 'docs') {
+          stderr('Invalid --category: expected files or docs.');
           return 1;
         }
         const syncMode = FolderSyncModeSchema.parse(values.mode);
@@ -836,6 +838,11 @@ export async function runNodeCli(
         ...(values['encrypt-keystore'] || passphrase ? { passphrase } : {}),
       });
 
+      if (quotaGb !== undefined) {
+        const cfg = await loadNodeConfig(dataDir);
+        await saveNodeConfig(dataDir, setNodeCategoryQuota(cfg, 'habitat', 'files', quotaBytes));
+      }
+
       if (asJson) {
         stdout(
           JSON.stringify(
@@ -896,8 +903,10 @@ export async function runNodeCli(
         });
       }
 
+      const daemonStatus = await readLocalDaemonStatus(dataDir);
       const summary = {
         paired: true,
+        daemon: daemonStatus,
         dataDir,
         deviceDid: identity.deviceSign.did,
         deviceLabel: identity.deviceLabel,
@@ -916,11 +925,18 @@ export async function runNodeCli(
       if (asJson) {
         stdout(JSON.stringify(summary, null, 2));
       } else {
+        const daemonLine = daemonStatus.running
+          ? `Running (PID ${daemonStatus.pid}${daemonStatus.health ? `, ${daemonStatus.health}` : ''}${typeof daemonStatus.connectedPeerCount === 'number' ? `, ${daemonStatus.connectedPeerCount} peers` : ''})`
+          : 'Stopped';
+        stdout(`Daemon:       ${daemonLine}`);
+        if (daemonStatus.running && daemonStatus.healthWarning) {
+          stdout(`Health Warn:  ${daemonStatus.healthWarning}`);
+        }
         stdout(`Device:       ${summary.deviceLabel} (${summary.deviceDid})`);
         stdout(`Server:       ${summary.serverUrl}`);
         stdout(`Space:        ${summary.spaceDid}${summary.subdomain ? ` (@${summary.subdomain})` : ''}`);
         stdout(`Files Quota:  ${formatBytes(summary.usedBlobBytes)} / ${formatBytes(summary.quotas.filesBytes)} (${summary.localBlobCount} blobs)`);
-        stdout(`Docs Quota:   ${formatBytes(summary.quotas.docsBytes)}  |  Media: ${formatBytes(summary.quotas.mediaBytes)}  |  Space Memory: ${formatBytes(summary.quotas.recordsBytes)}`);
+        stdout(`Docs Quota:   ${formatBytes(summary.quotas.docsBytes)}`);
         if (groupSummaries.length === 0) {
           stdout('Groups:       none');
         } else {

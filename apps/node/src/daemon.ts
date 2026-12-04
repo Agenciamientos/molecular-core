@@ -89,6 +89,95 @@ export interface MolecularNodeDaemonOptions {
   syncIntervalMs?: number;
 }
 
+export interface LocalDaemonRuntimeStatus {
+  running: boolean;
+  pid?: number;
+  startedAt?: string;
+  state?: 'online' | 'offline';
+  health?: 'ok' | 'degraded';
+  healthWarning?: string;
+  connectedPeerCount?: number;
+  updatedAt?: string;
+}
+
+const DAEMON_LOCK_FILENAME = 'daemon.lock';
+const DAEMON_STATUS_FILENAME = 'daemon-status.json';
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Inspects `<dataDir>/daemon.lock` and `<dataDir>/daemon-status.json` to report
+ * whether a `molecular-node start` daemon is currently alive for this data directory.
+ */
+export async function readLocalDaemonStatus(dataDir: string): Promise<LocalDaemonRuntimeStatus> {
+  const resolved = path.resolve(dataDir);
+  const lockPath = path.join(resolved, DAEMON_LOCK_FILENAME);
+  let lockPid: number | undefined;
+  let startedAt: string | undefined;
+
+  try {
+    const raw = await fs.readFile(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
+    if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
+      lockPid = parsed.pid;
+    }
+    if (typeof parsed.startedAt === 'string') {
+      startedAt = parsed.startedAt;
+    }
+  } catch {
+    return { running: false };
+  }
+
+  if (lockPid === undefined || !isProcessAlive(lockPid)) {
+    return { running: false };
+  }
+
+  const statusPath = path.join(resolved, DAEMON_STATUS_FILENAME);
+  try {
+    const rawStatus = await fs.readFile(statusPath, 'utf8');
+    const parsed = JSON.parse(rawStatus) as {
+      pid?: number;
+      state?: 'online' | 'offline';
+      health?: 'ok' | 'degraded';
+      healthWarning?: string;
+      connectedPeerCount?: number;
+      updatedAt?: string;
+    };
+    if (parsed.pid === lockPid) {
+      return {
+        running: true,
+        pid: lockPid,
+        ...(startedAt ? { startedAt } : {}),
+        ...(parsed.state ? { state: parsed.state } : {}),
+        ...(parsed.health ? { health: parsed.health } : {}),
+        ...(parsed.healthWarning ? { healthWarning: parsed.healthWarning } : {}),
+        ...(typeof parsed.connectedPeerCount === 'number'
+          ? { connectedPeerCount: parsed.connectedPeerCount }
+          : {}),
+        ...(parsed.updatedAt ? { updatedAt: parsed.updatedAt } : {}),
+      };
+    }
+  } catch {
+    // Status file may not have been written yet during startup
+  }
+
+  return {
+    running: true,
+    pid: lockPid,
+    ...(startedAt ? { startedAt } : {}),
+  };
+}
+
 export interface NodeDaemonStatus {
   running: boolean;
   deviceDid: string;
@@ -191,6 +280,7 @@ export class MolecularNodeDaemon {
   private health: 'ok' | 'degraded' = 'ok';
   private healthWarning: string | undefined;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private lockHeld = false;
   private running = false;
 
   constructor(options: MolecularNodeDaemonOptions) {
@@ -256,6 +346,112 @@ export class MolecularNodeDaemon {
     }
 
     await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await this.acquireDaemonLock();
+    try {
+      await this.startInner();
+    } catch (err) {
+      await this.cleanupFailedStart();
+      throw err;
+    }
+  }
+
+  private async acquireDaemonLock(): Promise<void> {
+    const lockPath = path.join(this.dataDir, DAEMON_LOCK_FILENAME);
+    const payload = `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const handle = await fs.open(lockPath, 'wx', 0o600);
+        try {
+          await handle.writeFile(payload, 'utf8');
+        } finally {
+          await handle.close();
+        }
+        this.lockHeld = true;
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err;
+        }
+        let existingPid: number | undefined;
+        try {
+          const raw = await fs.readFile(lockPath, 'utf8');
+          const parsed = JSON.parse(raw) as { pid?: unknown };
+          if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
+            existingPid = parsed.pid;
+          }
+        } catch {
+          // Corrupted lockfile; treat as stale
+        }
+        if (existingPid !== undefined && isProcessAlive(existingPid)) {
+          throw new Error(
+            `Another molecular-node daemon is already running for "${this.dataDir}" (PID ${existingPid}).`,
+          );
+        }
+        // Stale lock from a crashed process — remove and retry once
+        await fs.unlink(lockPath).catch(() => {});
+      }
+    }
+    throw new Error(`Failed to acquire daemon lock at "${lockPath}".`);
+  }
+
+  private async releaseDaemonLock(): Promise<void> {
+    if (!this.lockHeld) {
+      return;
+    }
+    this.lockHeld = false;
+    await fs.unlink(path.join(this.dataDir, DAEMON_LOCK_FILENAME)).catch(() => {});
+    await fs.unlink(path.join(this.dataDir, DAEMON_STATUS_FILENAME)).catch(() => {});
+  }
+
+  private async writeLocalStatusFile(
+    state: 'online' | 'offline',
+    connectedPeerCount: number,
+  ): Promise<void> {
+    if (!this.lockHeld) {
+      return;
+    }
+    const statusPath = path.join(this.dataDir, DAEMON_STATUS_FILENAME);
+    const tmpPath = `${statusPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    const body = {
+      pid: process.pid,
+      state,
+      health: this.health,
+      ...(this.healthWarning ? { healthWarning: this.healthWarning } : {}),
+      connectedPeerCount,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await fs.writeFile(tmpPath, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
+      await fs.rename(tmpPath, statusPath);
+    } catch {
+      await fs.unlink(tmpPath).catch(() => {});
+    }
+  }
+
+  private async cleanupFailedStart(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      await session.stop().catch(() => {});
+    }
+    this.sessions.clear();
+    this.habitatSession = null;
+    this.habitatEphemeral = null;
+    for (const relay of this.relays) {
+      await relay.disconnect().catch(() => {});
+    }
+    this.relays.length = 0;
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore
+      }
+      this.db = null;
+    }
+    await this.releaseDaemonLock();
+  }
+
+  private async startInner(): Promise<void> {
     await this.checkLocalSafety();
     await this.checkLowDiskSpace();
     let activeConfig = this.configOverride ?? (await loadNodeConfig(this.dataDir));
@@ -282,7 +478,7 @@ export class MolecularNodeDaemon {
     const habitatQuotaBytes =
       this.quotaBytesOverride ??
       this.configOverride?.habitat.quotas.filesBytes ??
-      Math.min(this.identity.quotaBytes, activeConfig.habitat.quotas.filesBytes);
+      activeConfig.habitat.quotas.filesBytes;
 
     if (this.storage instanceof FsFileStorage) {
       const cleanedTmp = await this.storage.cleanupStaleTempFiles().catch(() => 0);
@@ -535,6 +731,7 @@ export class MolecularNodeDaemon {
           .catch(() => {});
         await this.habitatSession.pushAndAnnounce().catch(() => {});
       }
+      await this.writeLocalStatusFile(state, snapshot.connectedPeerCount);
       return payload;
     } catch {
       return null;
@@ -630,6 +827,7 @@ export class MolecularNodeDaemon {
       this.db = null;
     }
 
+    await this.releaseDaemonLock();
     this.logger.info('Node daemon stopped.');
   }
 
@@ -671,7 +869,6 @@ export class MolecularNodeDaemon {
       config.syncRootDir,
       config.habitat.folders.files.path,
       config.habitat.folders.docs.path,
-      config.habitat.folders.media.path,
     ];
     for (const group of Object.values(config.groups)) {
       if (!group.enabled) continue;

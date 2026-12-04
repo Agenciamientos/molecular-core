@@ -146,15 +146,41 @@ export class DocsSyncEngine {
 
   /**
    * Pulls remote DocsApp records to the local folder (skipping unchanged hashes
-   * for echo prevention, and enforcing `quotaBytes`).
+   * for echo prevention, enforcing `quotaBytes`, and removing remotely deleted
+   * docs in `two-way` / `receive-only` modes).
    */
-  public async syncRemoteToLocal(): Promise<{ written: string[]; skippedQuota: string[] }> {
+  public async syncRemoteToLocal(): Promise<{
+    written: string[];
+    removed: string[];
+    skippedQuota: string[];
+  }> {
     await fs.mkdir(this.folderPath, { recursive: true });
     const docs = await this.docsApp.listDocs();
     const pathByDocId = buildDocPathMap(docs);
+    const remoteDocIds = new Set(docs.map((d) => d.id));
     const written: string[] = [];
+    const removed: string[] = [];
     const skippedQuota: string[] = [];
     let totalBytes = 0;
+
+    // Remove local copies of docs deleted remotely (except in protected mode)
+    for (const [rel, entry] of [...this.tracked.entries()]) {
+      if (remoteDocIds.has(entry.docId)) {
+        continue;
+      }
+      this.tracked.delete(rel);
+      if (this.syncMode !== 'protected') {
+        try {
+          const fullPath = await this.resolveSafePath(rel);
+          await this.backupLocalFileIfDifferent(rel, fullPath, entry.contentHash);
+          await fs.chmod(fullPath, 0o644).catch(() => {});
+          await fs.unlink(fullPath).catch(() => {});
+          removed.push(rel);
+        } catch {
+          // Ignore path/unlink errors during remote-delete cleanup
+        }
+      }
+    }
 
     for (const doc of docs) {
       const rel = pathByDocId.get(doc.id) ?? docRecordToRelativePath(doc);
@@ -192,32 +218,43 @@ export class DocsSyncEngine {
       written.push(rel);
     }
 
-    return { written, skippedQuota };
+    return { written, removed, skippedQuota };
   }
 
   /**
-   * Scans the local docs folder for new or edited `.md`/`.txt` files whose
-   * content hash differs from the last synced hash, publishing updates via DocsApp.
+   * Scans the local docs folder for new, edited, or (in two-way mode) deleted
+   * `.md`/`.txt` files, publishing updates via DocsApp while enforcing `quotaBytes`.
    */
-  public async scanLocalFolder(): Promise<{ created: string[]; updated: string[] }> {
+  public async scanLocalFolder(): Promise<{
+    created: string[];
+    updated: string[];
+    deleted: string[];
+    skippedQuota: string[];
+  }> {
     const created: string[] = [];
     const updated: string[] = [];
+    const deleted: string[] = [];
+    const skippedQuota: string[] = [];
     if (this.syncMode === 'receive-only') {
-      return { created, updated };
+      return { created, updated, deleted, skippedQuota };
     }
 
     await fs.mkdir(this.folderPath, { recursive: true });
     const files = await walkTextFilesRecursive(this.folderPath);
+    const onDisk = new Set(files);
     const remoteDocs = await this.docsApp.listDocs();
     const pathByDocId = buildDocPathMap(remoteDocs);
     const remoteByPath = new Map<string, DocRecord>();
+    let remoteTotalBytes = 0;
     for (const d of remoteDocs) {
       remoteByPath.set(pathByDocId.get(d.id) ?? docRecordToRelativePath(d), d);
+      remoteTotalBytes += Buffer.byteLength(d.body, 'utf8');
     }
 
     for (const rel of files) {
       const fullPath = await this.resolveSafePath(rel);
       const body = await fs.readFile(fullPath, 'utf8');
+      const bodyBytes = Buffer.byteLength(body, 'utf8');
       const hash = sha256Text(body);
       const existing = this.tracked.get(rel);
 
@@ -247,11 +284,21 @@ export class DocsSyncEngine {
         }
       }
 
+      const prevRemoteBytes = existing
+        ? Buffer.byteLength(remoteByPath.get(rel)?.body ?? '', 'utf8')
+        : 0;
+      const projectedBytes = remoteTotalBytes - prevRemoteBytes + bodyBytes;
+      if (projectedBytes > this.quotaBytes) {
+        skippedQuota.push(rel);
+        continue;
+      }
+
       if (existing) {
         const rec = await this.docsApp.updateDoc(existing.docId, {
           body,
           updatedByLabel: this.deviceLabel,
         });
+        remoteTotalBytes = projectedBytes;
         if (this.syncMode === 'protected') {
           await fs.chmod(fullPath, 0o444).catch(() => {});
         }
@@ -270,6 +317,7 @@ export class DocsSyncEngine {
           body,
           authorLabel: this.deviceLabel,
         });
+        remoteTotalBytes = projectedBytes;
         if (this.syncMode === 'protected') {
           await fs.chmod(fullPath, 0o444).catch(() => {});
         }
@@ -283,7 +331,21 @@ export class DocsSyncEngine {
       }
     }
 
-    return { created, updated };
+    // Detect locally deleted tracked docs
+    for (const [rel, entry] of [...this.tracked.entries()]) {
+      if (onDisk.has(rel)) {
+        continue;
+      }
+      if (this.syncMode === 'two-way') {
+        await this.docsApp.deleteDoc(entry.docId);
+        this.tracked.delete(rel);
+        deleted.push(rel);
+      } else {
+        this.tracked.delete(rel);
+      }
+    }
+
+    return { created, updated, deleted, skippedQuota };
   }
 
   private async backupLocalFileIfDifferent(

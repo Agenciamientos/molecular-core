@@ -4,7 +4,12 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { FeedApp } from '@molecular/app-feed';
-import { computeSha256Hex } from '@molecular/app-files';
+import {
+  computeSha256Hex,
+  DEFAULT_FILES_APP_ID,
+  FILE_RECORD_SCHEMA_URI,
+  FilesApp,
+} from '@molecular/app-files';
 import { INBOX_APP_ID, type InboxMessageRecord } from '@molecular/app-inbox';
 import { SpaceClient } from '@molecular/core';
 import { createNodeWillowSpaceStore } from '@molecular/core/node';
@@ -21,9 +26,11 @@ import { isCompanionNodeOnline } from '@molecular/shims';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { runNodeCli } from '../src/cli.js';
+import { createDefaultNodeConfig, saveNodeConfig } from '../src/config.js';
 import { FsFileStorage } from '../src/fs-file-storage.js';
 import { saveJoinedGroup } from '../src/groups-store.js';
 import { buildKeystoreFromPairing, saveNodeKeystore } from '../src/keystore.js';
+import { materializeReadOnlyFile } from '../src/snapshots.js';
 
 const tempDirs: string[] = [];
 
@@ -391,5 +398,110 @@ describe('molecular-node CLI', () => {
       }),
     ).toBe(0);
     expect(chatsShowOut.join('\n')).toContain('Welcome to Study Group!');
+  });
+
+  it('preserves and commits local edits during unlock -> edit -> lock CLI workflow', async () => {
+    const dir = await makeTempDir();
+    const syncRoot = path.join(dir, 'sync');
+    const cfg = createDefaultNodeConfig(syncRoot);
+    await saveNodeConfig(dir, cfg);
+
+    const deviceSign = generateEd25519KeyPair();
+    const deviceX25519 = generateX25519KeyPair();
+    const spaceKey = generateEd25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const db = new DatabaseSync(path.join(dir, 'willow.db'));
+    const handle = createNodeWillowSpaceStore({
+      spaceDid: spaceKey.did,
+      db,
+      payloadsRootDir: path.join(dir, 'payloads'),
+      defaultSigner: deviceSign,
+    });
+    const spaceClient = await SpaceClient.createSpace({
+      store: handle.store,
+      spaceKeyPair: spaceKey,
+      initialSteward: deviceSign,
+      initialStewardX25519: deviceX25519,
+      dropboxKeyPair: dropboxKey,
+      initialApps: [
+        {
+          appId: DEFAULT_FILES_APP_ID,
+          schemaUri: FILE_RECORD_SCHEMA_URI,
+          visibility: ['private'],
+          allowedRoles: ['steward', 'member'],
+        },
+      ],
+    });
+    const filesApp = new FilesApp({ space: spaceClient, appId: DEFAULT_FILES_APP_ID });
+    const storage = new FsFileStorage(path.join(dir, 'blobs'));
+    const originalBytes = new TextEncoder().encode('original-v1');
+    const originalSha = await computeSha256Hex(originalBytes);
+    await storage.putFile(spaceKey.did, originalSha, originalBytes);
+    await filesApp.publishFile({
+      name: 'report.txt',
+      sizeBytes: originalBytes.byteLength,
+      sha256: originalSha,
+    });
+
+    const targetPath = path.join(cfg.habitat.folders.files.path, 'report.txt');
+    await materializeReadOnlyFile(storage.getBlobPath(spaceKey.did, originalSha), targetPath);
+
+    const epochKeys = await spaceClient.exportUnlockedEpochKeys();
+    const encodedEpochs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(epochKeys)) {
+      encodedEpochs[k] = toBase64Url(v);
+    }
+    await handle.store.close();
+    db.close();
+
+    await saveNodeKeystore(
+      dir,
+      buildKeystoreFromPairing({
+        serverUrl: 'https://app.molpub.online',
+        appBaseUrl: 'https://app.molpub.online',
+        deviceLabel: 'CLI Edit Box',
+        deviceSign,
+        deviceX25519,
+        bundle: {
+          mode: 'sovereign-local',
+          spaceDid: spaceKey.did,
+          stewardDid: deviceSign.did,
+          stewardX25519PubKey: toBase64Url(deviceX25519.publicKey),
+          subdomain: 'editor',
+          billingAuthPrivateKey: toBase64Url(generateEd25519KeyPair().privateKey),
+          rootManifestEncryptionKey: toBase64Url(randomBytes(32)),
+          dropboxPrivateKey: toBase64Url(dropboxKey.privateKey),
+          historicalEpochKeys: encodedEpochs,
+        },
+      }),
+    );
+
+    // 1. Unlock
+    const unlockOut: string[] = [];
+    expect(
+      await runNodeCli(['unlock', 'report.txt', '--data-dir', dir, '--json'], {
+        stdout: (l) => unlockOut.push(l),
+      }),
+    ).toBe(0);
+
+    // 2. Edit the unlocked file on disk
+    await fs.writeFile(targetPath, 'updated-v2-content', 'utf8');
+
+    // 3. Lock (must NOT overwrite the edited file with original-v1!)
+    const lockOut: string[] = [];
+    expect(
+      await runNodeCli(['lock', 'report.txt', '--data-dir', dir, '--json'], {
+        stdout: (l) => lockOut.push(l),
+      }),
+    ).toBe(0);
+    const lockResult = JSON.parse(lockOut.join('\n')) as { ok: boolean; changed: boolean };
+    expect(lockResult.ok).toBe(true);
+    expect(lockResult.changed).toBe(true);
+
+    // Verify disk content is preserved and re-protected (0444)
+    expect(await fs.readFile(targetPath, 'utf8')).toBe('updated-v2-content');
+    const finalStat = await fs.stat(targetPath);
+    expect(finalStat.mode & 0o777).toBe(0o444);
   });
 });

@@ -402,7 +402,11 @@ export class SpaceSyncSession {
       const localScan = await this.withStoreLock(() =>
         this.folderSyncEngine!.scanLocalFolder(),
       );
-      if (localScan.added.length > 0 || localScan.locallyRemoved.length > 0) {
+      if (
+        localScan.added.length > 0 ||
+        localScan.updated.length > 0 ||
+        localScan.locallyRemoved.length > 0
+      ) {
         publishedLocalChanges = true;
       }
     }
@@ -417,7 +421,11 @@ export class SpaceSyncSession {
       const docLocal = await this.withStoreLock(() =>
         this.docsSyncEngine!.scanLocalFolder(),
       );
-      if (docLocal.created.length > 0 || docLocal.updated.length > 0) {
+      if (
+        docLocal.created.length > 0 ||
+        docLocal.updated.length > 0 ||
+        docLocal.deleted.length > 0
+      ) {
         publishedLocalChanges = true;
       }
       await this.withStoreLock(() => this.docsSyncEngine!.syncRemoteToLocal());

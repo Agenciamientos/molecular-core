@@ -40,10 +40,11 @@ describe('Interactive Terminal UI (TUI)', () => {
     });
 
     // Scripted interactive session:
+    // '' (empty Enter) -> refreshes without quitting
     // 1 -> Edit quotas -> 1 (Files) -> 25gb
     // 2 -> Edit folder modes -> 2 (Docs) -> 1 (protected / enable)
     // q -> Quit
-    const commands = ['1', '1', '25gb', '2', '2', '1', 'q'];
+    const commands = ['', '1', '1', '25gb', '2', '2', '1', 'q'];
     const tuiPromise = runNodeTui({
       dataDir: dir,
       input,
@@ -59,6 +60,9 @@ describe('Interactive Terminal UI (TUI)', () => {
     const exitCode = await tuiPromise;
     expect(exitCode).toBe(0);
     expect(rendered).toContain('Molecular Companion Node — Interactive Settings (TUI)');
+    expect(rendered).toContain('Daemon: Stopped');
+    expect(rendered).not.toContain('Space Memory');
+    expect(rendered).not.toContain('Media');
     expect(rendered).toContain('Updated Habitat files quota to 25.0 GB');
     expect(rendered).toContain('Set Habitat docs folder to "protected" mode');
 

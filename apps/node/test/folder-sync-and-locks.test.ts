@@ -168,4 +168,67 @@ describe('FolderSyncEngine (Protected Mode) & FileLockManager', () => {
     engineA.close();
     await store.close();
   });
+
+  it('syncs local edits to already-tracked files in two-way mode', async () => {
+    const dir = await makeTempDir();
+    const syncFolder = path.join(dir, 'two-way-files');
+    await fs.mkdir(syncFolder, { recursive: true });
+
+    const spaceKey = generateEd25519KeyPair();
+    const device = generateEd25519KeyPair();
+    const deviceX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: device });
+    const client = await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: device,
+      initialStewardX25519: deviceX25519,
+      dropboxKeyPair: dropboxKey,
+      initialApps: [
+        {
+          appId: DEFAULT_FILES_APP_ID,
+          schemaUri: FILE_RECORD_SCHEMA_URI,
+          visibility: ['private'],
+          allowedRoles: ['steward', 'member'],
+        },
+      ],
+    });
+
+    const filesApp = new FilesApp({ space: client });
+    const storage = new FsFileStorage(path.join(dir, 'blobs'));
+    const locks = new FileLockManager({ space: client, deviceLabel: 'TwoWay Node' });
+
+    const engine = new FolderSyncEngine({
+      spaceDid: spaceKey.did,
+      folderPath: syncFolder,
+      syncMode: 'two-way',
+      quotaBytes: 10 * 1024 * 1024,
+      deviceLabel: 'TwoWay Node',
+      filesApp,
+      storage,
+      locks,
+    });
+
+    const filePath = path.join(syncFolder, 'notes.txt');
+    await fs.writeFile(filePath, 'initial-content', 'utf8');
+    const scan1 = await engine.scanLocalFolder();
+    expect(scan1.added).toEqual(['notes.txt']);
+    expect(scan1.updated).toEqual([]);
+
+    // Edit the already-tracked file in place
+    await fs.writeFile(filePath, 'edited-content-v2', 'utf8');
+    const scan2 = await engine.scanLocalFolder();
+    expect(scan2.added).toEqual([]);
+    expect(scan2.updated).toEqual(['notes.txt']);
+
+    const records = await filesApp.listFiles();
+    expect(records).toHaveLength(1);
+    const updatedBlob = await storage.getFileBlob(spaceKey.did, records[0]!.sha256);
+    expect(await updatedBlob!.text()).toBe('edited-content-v2');
+
+    engine.close();
+    await store.close();
+  });
 });

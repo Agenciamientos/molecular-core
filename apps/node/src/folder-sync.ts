@@ -220,21 +220,60 @@ export class FolderSyncEngine {
   }
 
   /**
+   * Populates the in-memory `tracked` map from remote `FilesApp` metadata
+   * without touching or overwriting any files on disk. Used by one-shot CLI
+   * commands (`unlock`, `lock`, `rm`) so unlocked/edited files are never clobbered.
+   */
+  public async hydrateTrackedFromRemote(): Promise<TrackedSyncFile[]> {
+    const records = await this.filesApp.listFiles({ reverse: false });
+    const activeLocks = await this.locks.listActiveLocks().catch(() => []);
+    const lockedBySelf = new Set(
+      activeLocks
+        .filter((l) => l.holderDid === this.locks.actorDid)
+        .map((l) => l.fileId),
+    );
+
+    const latestByPath = new Map<string, FileRecord>();
+    for (const rec of records) {
+      latestByPath.set(fileRecordToRelativePath(rec), rec);
+    }
+
+    for (const [rel, rec] of latestByPath.entries()) {
+      const hash = rec.sha256.toLowerCase();
+      if (!this.tracked.has(rel)) {
+        this.tracked.set(rel, {
+          relativePath: rel,
+          fileId: rec.id,
+          sha256: hash,
+          sizeBytes: rec.sizeBytes,
+          unlocked: lockedBySelf.has(rec.id),
+          locallyDeleted: false,
+          updatedAt: rec.createdAt,
+        });
+      }
+    }
+
+    return this.getTrackedFiles();
+  }
+
+  /**
    * Scans the local working tree for newly added files, force-deleted files,
    * and (in two-way mode) modifications.
    */
   public async scanLocalFolder(): Promise<{
     added: string[];
+    updated: string[];
     locallyRemoved: string[];
     skippedQuota: string[];
   }> {
     await fs.mkdir(this.folderPath, { recursive: true });
     const onDisk = new Set(await walkFilesRecursive(this.folderPath));
     const added: string[] = [];
+    const updated: string[] = [];
     const locallyRemoved: string[] = [];
     const skippedQuota: string[] = [];
 
-    // 1. Detect newly added files (allowed in protected & two-way modes; ignored in receive-only)
+    // 1. Detect newly added files (and local modifications in two-way mode); ignored in receive-only
     if (this.syncMode !== 'receive-only') {
       const existingRemoteRecords = await this.filesApp.listFiles({ reverse: false });
       const remoteByPathAndHash = new Map<string, FileRecord>();
@@ -250,7 +289,37 @@ export class FolderSyncEngine {
         const { fullPath } = await this.resolveSafePath(rel);
         const stat = await fs.stat(fullPath);
         if (existing && !existing.locallyDeleted) {
-          if (this.syncMode === 'protected' && !existing.unlocked && stat.size !== existing.sizeBytes) {
+          if (this.syncMode === 'two-way') {
+            const newSha = await computeStreamSha256Hex(fullPath);
+            if (newSha !== existing.sha256) {
+              const alreadyStored = await this.storage.hasFile(this.spaceDid, newSha);
+              if (!alreadyStored) {
+                const usage = await this.storage.getUsageBytes(this.spaceDid);
+                if (usage + stat.size > this.quotaBytes) {
+                  skippedQuota.push(rel);
+                  continue;
+                }
+                await copyFileIntoBlobStorage(this.storage, this.spaceDid, newSha, fullPath);
+              }
+              const { folder, name } = splitRelativePath(rel);
+              const newRecord = await this.filesApp.publishFile({
+                name,
+                ...(folder ? { folder } : {}),
+                sizeBytes: stat.size,
+                sha256: newSha,
+              });
+              await this.filesApp.deleteFile(existing.fileId);
+              existing.fileId = newRecord.id;
+              existing.sha256 = newSha;
+              existing.sizeBytes = stat.size;
+              existing.updatedAt = new Date().toISOString();
+              updated.push(rel);
+            }
+          } else if (
+            this.syncMode === 'protected' &&
+            !existing.unlocked &&
+            stat.size !== existing.sizeBytes
+          ) {
             this.onError?.(
               new Error(
                 `Protected file "${rel}" changed size on disk without unlock (expected ${existing.sizeBytes} bytes, got ${stat.size}). Run "molecular-node verify" to check blob integrity.`,
@@ -338,7 +407,7 @@ export class FolderSyncEngine {
       }
     }
 
-    return { added, locallyRemoved, skippedQuota };
+    return { added, updated, locallyRemoved, skippedQuota };
   }
 
   /**

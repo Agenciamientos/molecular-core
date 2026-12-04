@@ -10,21 +10,18 @@ export const MIB = 1024 * 1024;
 
 export const DEFAULT_HABITAT_QUOTAS = {
   filesBytes: 10 * GIB,
-  docsBytes: 1 * GIB,
-  mediaBytes: 1 * GIB,
-  recordsBytes: 1 * GIB,
+  docsBytes: 50 * MIB,
 } as const;
 
 export const DEFAULT_GROUP_QUOTAS = {
   filesBytes: 10 * GIB,
-  docsBytes: 1 * GIB,
-  recordsBytes: 256 * MIB,
+  docsBytes: 50 * MIB,
 } as const;
 
 export const FolderSyncModeSchema = z.enum(['protected', 'receive-only', 'two-way']);
 export type FolderSyncMode = z.infer<typeof FolderSyncModeSchema>;
 
-export const StorageCategorySchema = z.enum(['files', 'docs', 'media', 'records']);
+export const StorageCategorySchema = z.enum(['files', 'docs']);
 export type StorageCategory = z.infer<typeof StorageCategorySchema>;
 
 export const FolderMappingConfigSchema = z.object({
@@ -37,15 +34,12 @@ export type FolderMappingConfig = z.infer<typeof FolderMappingConfigSchema>;
 export const HabitatQuotasSchema = z.object({
   filesBytes: z.number().int().positive().default(DEFAULT_HABITAT_QUOTAS.filesBytes),
   docsBytes: z.number().int().positive().default(DEFAULT_HABITAT_QUOTAS.docsBytes),
-  mediaBytes: z.number().int().positive().default(DEFAULT_HABITAT_QUOTAS.mediaBytes),
-  recordsBytes: z.number().int().positive().default(DEFAULT_HABITAT_QUOTAS.recordsBytes),
 });
 export type HabitatQuotas = z.infer<typeof HabitatQuotasSchema>;
 
 export const GroupQuotasSchema = z.object({
   filesBytes: z.number().int().positive().default(DEFAULT_GROUP_QUOTAS.filesBytes),
   docsBytes: z.number().int().positive().default(DEFAULT_GROUP_QUOTAS.docsBytes),
-  recordsBytes: z.number().int().positive().default(DEFAULT_GROUP_QUOTAS.recordsBytes),
 });
 export type GroupQuotas = z.infer<typeof GroupQuotasSchema>;
 
@@ -84,7 +78,6 @@ export const NodeConfigSchema = z.object({
     folders: z.object({
       files: FolderMappingConfigSchema,
       docs: FolderMappingConfigSchema,
-      media: FolderMappingConfigSchema,
     }),
   }),
   groups: z.record(z.string(), GroupNodeConfigSchema).default({}),
@@ -129,11 +122,6 @@ export function createDefaultNodeConfig(syncRootDir = resolveDefaultSyncRootDir(
         },
         docs: {
           path: path.join(root, 'habitat', 'docs'),
-          enabled: true,
-          syncMode: 'protected',
-        },
-        media: {
-          path: path.join(root, 'habitat', 'media'),
           enabled: true,
           syncMode: 'protected',
         },
@@ -233,9 +221,6 @@ export function setNodeCategoryQuota(
   if (!group) {
     throw new Error(`Unknown Group Space "${scope}" in node config.`);
   }
-  if (category === 'media') {
-    throw new Error('Group Spaces only have files, docs, and records quotas.');
-  }
   const key = `${category}Bytes` as keyof GroupQuotas;
   group.quotas[key] = bytes;
   return NodeConfigSchema.parse(next);
@@ -244,7 +229,7 @@ export function setNodeCategoryQuota(
 export function setNodeFolderMode(
   config: NodeConfig,
   scope: 'habitat' | string,
-  category: 'files' | 'docs' | 'media',
+  category: StorageCategory,
   syncMode: FolderSyncMode,
   enabled?: boolean,
 ): NodeConfig {
@@ -259,9 +244,6 @@ export function setNodeFolderMode(
   const group = next.groups[scope];
   if (!group) {
     throw new Error(`Unknown Group Space "${scope}" in node config.`);
-  }
-  if (category === 'media') {
-    throw new Error('Group Spaces do not have a separate media folder.');
   }
   group.folders[category].syncMode = syncMode;
   if (enabled !== undefined) {

@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import type { Readable, Writable } from 'node:stream';
@@ -17,6 +18,7 @@ import {
   setNodeFolderMode,
   type StorageCategory,
 } from './config.js';
+import { type LocalDaemonRuntimeStatus, readLocalDaemonStatus } from './daemon.js';
 import { FsFileStorage } from './fs-file-storage.js';
 import {
   joinGroupFromInviteInput,
@@ -66,6 +68,33 @@ export function parseSizeInput(raw: string): number {
   return Math.round(value);
 }
 
+async function computeFolderUsageBytes(rootDir: string): Promise<number> {
+  let entries;
+  try {
+    entries = await fs.readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) {
+      continue;
+    }
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      total += await computeFolderUsageBytes(full);
+    } else if (entry.isFile()) {
+      try {
+        const stat = await fs.stat(full);
+        total += stat.size;
+      } catch {
+        // Ignore files removed concurrently
+      }
+    }
+  }
+  return total;
+}
+
 function renderBar(usedBytes: number, limitBytes: number, width = 18): string {
   const ratio = limitBytes > 0 ? Math.min(1, usedBytes / limitBytes) : 0;
   const filled = Math.round(ratio * width);
@@ -74,19 +103,23 @@ function renderBar(usedBytes: number, limitBytes: number, width = 18): string {
 
 function renderDashboard(options: {
   config: NodeConfig;
+  daemon: LocalDaemonRuntimeStatus;
   deviceLabel: string | null;
   deviceDid: string | null;
   spaceDid: string | null;
   usedFilesBytes: number;
+  usedDocsBytes: number;
   groupUsageBytes: Record<string, number>;
   snapshotCount: number;
 }): string {
   const {
     config,
+    daemon,
     deviceLabel,
     deviceDid,
     spaceDid,
     usedFilesBytes,
+    usedDocsBytes,
     groupUsageBytes,
     snapshotCount,
   } = options;
@@ -94,6 +127,13 @@ function renderDashboard(options: {
   lines.push('================================================================');
   lines.push('  Molecular Companion Node — Interactive Settings (TUI)');
   lines.push('================================================================');
+  const daemonLine = daemon.running
+    ? `Running (PID ${daemon.pid}${daemon.health ? `, ${daemon.health}` : ''}${typeof daemon.connectedPeerCount === 'number' ? `, ${daemon.connectedPeerCount} peers` : ''})`
+    : 'Stopped';
+  lines.push(`  Daemon: ${daemonLine}`);
+  if (daemon.running && daemon.healthWarning) {
+    lines.push(`  Alert:  ${daemon.healthWarning}`);
+  }
   if (deviceDid && spaceDid) {
     lines.push(`  Device: ${deviceLabel ?? 'CLI Node'} (${deviceDid.slice(0, 28)}...)`);
     lines.push(`  Space:  ${spaceDid.slice(0, 34)}...`);
@@ -107,13 +147,7 @@ function renderDashboard(options: {
     `    Files         ${renderBar(usedFilesBytes, config.habitat.quotas.filesBytes)}  ${formatSize(usedFilesBytes)} / ${formatSize(config.habitat.quotas.filesBytes)}  [${config.habitat.folders.files.enabled ? config.habitat.folders.files.syncMode : 'disabled'}]`,
   );
   lines.push(
-    `    Docs          ${renderBar(0, config.habitat.quotas.docsBytes)}  0 B / ${formatSize(config.habitat.quotas.docsBytes)}  [${config.habitat.folders.docs.enabled ? config.habitat.folders.docs.syncMode : 'disabled'}]`,
-  );
-  lines.push(
-    `    Media         ${renderBar(0, config.habitat.quotas.mediaBytes)}  0 B / ${formatSize(config.habitat.quotas.mediaBytes)}  [${config.habitat.folders.media.enabled ? config.habitat.folders.media.syncMode : 'disabled'}]`,
-  );
-  lines.push(
-    `    Space Memory  ${renderBar(0, config.habitat.quotas.recordsBytes)}  limit ${formatSize(config.habitat.quotas.recordsBytes)}`,
+    `    Docs          ${renderBar(usedDocsBytes, config.habitat.quotas.docsBytes)}  ${formatSize(usedDocsBytes)} / ${formatSize(config.habitat.quotas.docsBytes)}  [${config.habitat.folders.docs.enabled ? config.habitat.folders.docs.syncMode : 'disabled'}]`,
   );
 
   const groupList = Object.values(config.groups);
@@ -133,7 +167,7 @@ function renderDashboard(options: {
     `  Snapshots: ${snapshotCount} stored (retention: ${config.snapshots.retainHourly}h / ${config.snapshots.retainDaily}d / ${config.snapshots.retainWeekly}w)`,
   );
   lines.push('----------------------------------------------------------------');
-  lines.push('  [1] Edit Storage Quotas (Files / Docs / Media / Space Memory)');
+  lines.push('  [1] Edit Storage Quotas (Files / Docs)');
   lines.push('  [2] Edit Folder Sync Modes (protected / receive-only / two-way)');
   lines.push('  [3] View & Restore Snapshots');
   lines.push('  [g] Join Group Space (1-Click Link / Invite Code / Join Request)');
@@ -177,9 +211,11 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
         output.write('\x1Bc');
       }
 
+      const daemon = await readLocalDaemonStatus(options.dataDir);
       const usedFilesBytes = identity
         ? await storage.getUsageBytes(identity.spaceDid)
         : 0;
+      const usedDocsBytes = await computeFolderUsageBytes(config.habitat.folders.docs.path);
       const joinedGroups = await loadJoinedGroups(options.dataDir);
       let configDirty = false;
       for (const g of joinedGroups) {
@@ -197,20 +233,25 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
       }
 
       const groupUsageBytes: Record<string, number> = {};
+      let totalSnapshots = 0;
       for (const g of Object.values(config.groups)) {
         groupUsageBytes[g.spaceDid] = await storage.getUsageBytes(g.spaceDid);
+        totalSnapshots += (await snapshots.listSnapshots(g.spaceDid)).length;
       }
-      const snapList = identity ? await snapshots.listSnapshots(identity.spaceDid) : [];
+      const habitatSnapList = identity ? await snapshots.listSnapshots(identity.spaceDid) : [];
+      totalSnapshots += habitatSnapList.length;
 
       write(
         renderDashboard({
           config,
+          daemon,
           deviceLabel: identity?.deviceLabel ?? null,
           deviceDid: identity?.deviceSign.did ?? null,
           spaceDid: identity?.spaceDid ?? null,
           usedFilesBytes,
+          usedDocsBytes,
           groupUsageBytes,
-          snapshotCount: snapList.length,
+          snapshotCount: totalSnapshots,
         }),
       );
       if (message) {
@@ -224,7 +265,11 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
       }
       const choice = rawChoice.trim().toLowerCase();
 
-      if (choice === 'q' || choice === 'quit' || choice === 'exit' || choice === '') {
+      if (choice === '') {
+        continue;
+      }
+
+      if (choice === 'q' || choice === 'quit' || choice === 'exit') {
         break;
       }
 
@@ -252,15 +297,14 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
           }
         }
 
-        const categories: StorageCategory[] =
-          scope === 'habitat' ? ['files', 'docs', 'media', 'records'] : ['files', 'docs', 'records'];
+        const categories: StorageCategory[] = ['files', 'docs'];
         const quotasObj =
           scope === 'habitat' ? config.habitat.quotas : config.groups[scope]!.quotas;
         write('');
         write(`  Which ${scopeLabel} category quota to update?`);
         categories.forEach((cat, idx) => {
           const val = quotasObj[`${cat}Bytes` as keyof typeof quotasObj] as number;
-          const label = cat === 'records' ? 'Space Memory' : cat[0]!.toUpperCase() + cat.slice(1);
+          const label = cat[0]!.toUpperCase() + cat.slice(1);
           write(`    [${idx + 1}] ${label.padEnd(12)} (current: ${formatSize(val)})`);
         });
         const catChoice = (await ask(`  Category [1-${categories.length}, Enter to cancel]: `))?.trim() ?? '';
@@ -310,8 +354,7 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
           }
         }
 
-        const folderCats =
-          scope === 'habitat' ? (['files', 'docs', 'media'] as const) : (['files', 'docs'] as const);
+        const folderCats: readonly StorageCategory[] = ['files', 'docs'];
         const foldersObj =
           scope === 'habitat' ? config.habitat.folders : config.groups[scope]!.folders;
         write('');
@@ -368,26 +411,50 @@ export async function runNodeTui(options: RunNodeTuiOptions): Promise<number> {
           message = 'Pair the node first to view or restore snapshots.';
           continue;
         }
-        if (snapList.length === 0) {
+        const groupList = Object.values(config.groups);
+        let targetSpaceDid = identity.spaceDid;
+        let targetFolder = config.habitat.folders.files.path;
+        let targetSnapList = habitatSnapList;
+        if (groupList.length > 0) {
+          write('');
+          write('  Select Space to view snapshots:');
+          write('    [1] Habitat');
+          groupList.forEach((g, i) => {
+            write(`    [${i + 2}] Group: ${g.label} (${g.slug})`);
+          });
+          const spChoice = (await ask(`  Space [1-${groupList.length + 1}, Enter for Habitat]: `))?.trim() ?? '1';
+          const spNum = spChoice ? Number(spChoice) : 1;
+          if (!Number.isInteger(spNum) || spNum < 1 || spNum > groupList.length + 1) {
+            message = 'Cancelled.';
+            continue;
+          }
+          if (spNum > 1) {
+            const g = groupList[spNum - 2]!;
+            targetSpaceDid = g.spaceDid;
+            targetFolder = g.folders.files.path;
+            targetSnapList = await snapshots.listSnapshots(g.spaceDid);
+          }
+        }
+        if (targetSnapList.length === 0) {
           message = 'No snapshots stored yet. Run "molecular-node snapshots create" to take one.';
           continue;
         }
         write('');
         write('  Stored Snapshots:');
-        snapList.forEach((s, i) => {
+        targetSnapList.forEach((s, i) => {
           write(`    [${i + 1}] ${s.id} (${s.tier}) — ${s.entries.length} files — ${s.createdAt}`);
         });
         const sChoice = (await ask('  Restore missing files from snapshot # (Enter to go back): '))?.trim() ?? '';
         const sIdx = Number(sChoice) - 1;
-        if (!Number.isInteger(sIdx) || sIdx < 0 || sIdx >= snapList.length) {
+        if (!Number.isInteger(sIdx) || sIdx < 0 || sIdx >= targetSnapList.length) {
           message = 'Cancelled.';
           continue;
         }
-        const targetSnap = snapList[sIdx]!;
+        const targetSnap = targetSnapList[sIdx]!;
         const res = await snapshots.restoreSnapshot({
-          spaceDid: identity.spaceDid,
+          spaceDid: targetSpaceDid,
           snapshotId: targetSnap.id,
-          targetFolder: config.habitat.folders.files.path,
+          targetFolder,
         });
         message = `Restored ${res.restored.length} file(s) from ${targetSnap.id} (${res.missingBlobs.length} missing blobs).`;
         continue;
