@@ -51,6 +51,10 @@ const Time24hSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, {
   message: 'Expected HH:MM 24-hour time format.',
 });
 
+export const CurrencyCodeSchema = z.string().regex(/^[A-Z]{3}$/, {
+  message: 'Expected 3-letter uppercase ISO-4217 currency code (e.g. USD, GTQ, EUR).',
+});
+
 export const StorefrontServiceSchema = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
   name: SafeTextSchema(120),
@@ -59,7 +63,7 @@ export const StorefrontServiceSchema = z.object({
   price: z
     .object({
       amount: z.number().nonnegative(),
-      currency: z.string().regex(/^[A-Z]{3}$/),
+      currency: CurrencyCodeSchema,
     })
     .optional(),
   imageUrl: SafeHttpsUrlSchema.optional(),
@@ -155,6 +159,15 @@ export const STOREFRONT_THEME_IDS = [
 ] as const;
 export const StorefrontThemeIdSchema = z.enum(STOREFRONT_THEME_IDS);
 export type StorefrontThemeId = z.infer<typeof StorefrontThemeIdSchema>;
+
+export const STOREFRONT_LOGO_PLACEMENTS = [
+  'auto',
+  'hero-and-nav',
+  'nav-and-footer',
+  'footer-only',
+] as const;
+export const StorefrontLogoPlacementSchema = z.enum(STOREFRONT_LOGO_PLACEMENTS);
+export type StorefrontLogoPlacement = z.infer<typeof StorefrontLogoPlacementSchema>;
 
 export const STOREFRONT_PALETTE_IDS = [
   // Classic (Generic)
@@ -305,7 +318,9 @@ export const SiteDocumentSchema = z.object({
     description: SafeTextSchema(4000).optional(),
     locale: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/).default('en'),
     timezone: z.string().min(1).max(64),
+    currency: CurrencyCodeSchema.optional(),
     logoUrl: SafeHttpsUrlSchema.optional(),
+    logoPlacement: StorefrontLogoPlacementSchema.optional(),
     coverImageUrl: SafeHttpsUrlSchema.optional(),
     theme: StorefrontThemeIdSchema.optional(),
     palette: StorefrontPaletteIdSchema.optional(),
