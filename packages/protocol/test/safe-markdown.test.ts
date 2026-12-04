@@ -103,6 +103,27 @@ describe('Safe Markdown AST & HTML renderer', () => {
     expect(html.length).toBeGreaterThan(0);
     expect(elapsedMs).toBeLessThan(100);
   });
+
+  it('renders fenced code blocks and nested inline code inside bold/italic safely', () => {
+    const md = [
+      'Use **`molecular-core`** with *`npm test`*.',
+      '',
+      '```bash',
+      'npm install',
+      'echo "<script>nope</script>"',
+      '```',
+    ].join('\n');
+
+    const blocks = parseSafeMarkdown(md);
+    expect(blocks.some((b) => b.type === 'code_block' && b.language === 'bash')).toBe(true);
+
+    const html = renderSafeMarkdownHtml(md);
+    expect(html).toContain('<strong><code>molecular-core</code></strong>');
+    expect(html).toContain('<em><code>npm test</code></em>');
+    expect(html).toContain('<pre><code class="language-bash">');
+    expect(html).toContain('&lt;script&gt;nope&lt;/script&gt;');
+    expect(html).not.toContain('<script>');
+  });
 });
 
 describe('SiteDocumentSchema gallery & custom sections', () => {

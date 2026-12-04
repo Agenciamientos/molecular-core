@@ -1,7 +1,7 @@
 export type SafeMarkdownInline =
   | { type: 'text'; value: string }
-  | { type: 'strong'; value: string }
-  | { type: 'em'; value: string }
+  | { type: 'strong'; value: string; children?: SafeMarkdownInline[] }
+  | { type: 'em'; value: string; children?: SafeMarkdownInline[] }
   | { type: 'code'; value: string }
   | { type: 'link'; label: string; href: string };
 
@@ -10,6 +10,7 @@ export type SafeMarkdownBlock =
   | { type: 'paragraph'; inlines: SafeMarkdownInline[] }
   | { type: 'blockquote'; inlines: SafeMarkdownInline[] }
   | { type: 'list'; ordered: boolean; items: SafeMarkdownInline[][] }
+  | { type: 'code_block'; language?: string; value: string }
   | { type: 'hr' };
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -55,11 +56,34 @@ function pushText(nodes: SafeMarkdownInline[], text: string): void {
   }
 }
 
+function parseCodeChildren(inner: string): SafeMarkdownInline[] | undefined {
+  if (!inner.includes('`')) {
+    return undefined;
+  }
+  const children: SafeMarkdownInline[] = [];
+  let i = 0;
+  let hasCode = false;
+  while (i < inner.length) {
+    if (inner[i] === '`') {
+      const end = inner.indexOf('`', i + 1);
+      if (end > i + 1) {
+        children.push({ type: 'code', value: inner.slice(i + 1, end) });
+        hasCode = true;
+        i = end + 1;
+        continue;
+      }
+    }
+    pushText(children, inner[i]!);
+    i += 1;
+  }
+  return hasCode ? children : undefined;
+}
+
 /**
  * Linear-time inline Markdown scanner supporting:
  * - `` `inline code` ``
- * - `**bold**`
- * - `*italic*`
+ * - `**bold**` (including nested `` **`code`** ``)
+ * - `*italic*` (including nested `` *`code`* ``)
  * - `[label](https://...)` / `[label](mailto:...)`
  *
  * Raw HTML (`<script>`, `<img ...>`) and Markdown images (`![alt](url)`) are NEVER
@@ -83,21 +107,25 @@ export function parseSafeMarkdownInlines(input: string): SafeMarkdownInline[] {
       }
     }
 
-    // Bold: **text**
+    // Bold: **text** (supports nested `code`)
     if (ch === '*' && input[i + 1] === '*') {
       const end = input.indexOf('**', i + 2);
       if (end > i + 2) {
-        nodes.push({ type: 'strong', value: input.slice(i + 2, end) });
+        const inner = input.slice(i + 2, end);
+        const children = parseCodeChildren(inner);
+        nodes.push(children ? { type: 'strong', value: inner, children } : { type: 'strong', value: inner });
         i = end + 2;
         continue;
       }
     }
 
-    // Italic: *text*
+    // Italic: *text* (supports nested `code`)
     if (ch === '*' && input[i + 1] !== '*') {
       const end = input.indexOf('*', i + 1);
       if (end > i + 1) {
-        nodes.push({ type: 'em', value: input.slice(i + 1, end) });
+        const inner = input.slice(i + 1, end);
+        const children = parseCodeChildren(inner);
+        nodes.push(children ? { type: 'em', value: inner, children } : { type: 'em', value: inner });
         i = end + 1;
         continue;
       }
@@ -220,6 +248,26 @@ export function parseSafeMarkdown(input: string): SafeMarkdownBlock[] {
       continue;
     }
 
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim();
+      const safeLang = /^[a-zA-Z0-9_+-]{1,24}$/.test(lang) ? lang : undefined;
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i]!.trim().startsWith('```')) {
+        codeLines.push(lines[i]!);
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1; // consume closing fence
+      }
+      blocks.push({
+        type: 'code_block',
+        ...(safeLang ? { language: safeLang } : {}),
+        value: codeLines.join('\n'),
+      });
+      continue;
+    }
+
     if (isHorizontalRule(trimmed)) {
       blocks.push({ type: 'hr' });
       i += 1;
@@ -292,6 +340,7 @@ export function parseSafeMarkdown(input: string): SafeMarkdownBlock[] {
       const nextTrimmed = lines[i]!.trim();
       if (
         nextTrimmed.length === 0 ||
+        nextTrimmed.startsWith('```') ||
         isHorizontalRule(nextTrimmed) ||
         matchHeading(nextTrimmed) !== null ||
         matchBlockquoteLine(nextTrimmed) !== null ||
@@ -320,9 +369,9 @@ function renderInlinesHtml(inlines: SafeMarkdownInline[]): string {
         case 'text':
           return escapeMarkdownHtml(node.value).replace(/\n/g, '<br />');
         case 'strong':
-          return `<strong>${escapeMarkdownHtml(node.value)}</strong>`;
+          return `<strong>${node.children ? renderInlinesHtml(node.children) : escapeMarkdownHtml(node.value)}</strong>`;
         case 'em':
-          return `<em>${escapeMarkdownHtml(node.value)}</em>`;
+          return `<em>${node.children ? renderInlinesHtml(node.children) : escapeMarkdownHtml(node.value)}</em>`;
         case 'code':
           return `<code>${escapeMarkdownHtml(node.value)}</code>`;
         case 'link':
@@ -356,6 +405,12 @@ export function renderSafeMarkdownHtml(input: string): string {
             .join('');
           return `<${tag}>${itemsHtml}</${tag}>`;
         }
+        case 'code_block': {
+          const langAttr = block.language
+            ? ` class="language-${escapeMarkdownHtml(block.language)}"`
+            : '';
+          return `<pre><code${langAttr}>${escapeMarkdownHtml(block.value)}</code></pre>`;
+        }
         case 'hr':
           return '<hr />';
       }
@@ -365,7 +420,13 @@ export function renderSafeMarkdownHtml(input: string): string {
 
 function inlinesToPlainText(inlines: SafeMarkdownInline[]): string {
   return inlines
-    .map((node) => (node.type === 'link' ? node.label : node.value))
+    .map((node) => {
+      if (node.type === 'link') return node.label;
+      if ((node.type === 'strong' || node.type === 'em') && node.children) {
+        return inlinesToPlainText(node.children);
+      }
+      return node.value;
+    })
     .join('')
     .replace(/\s+/g, ' ')
     .trim();
@@ -379,7 +440,9 @@ export function markdownToPlainExcerpt(input: string, maxLength = 220): string {
   const parts: string[] = [];
   for (const block of blocks) {
     if (block.type === 'hr') continue;
-    if (block.type === 'list') {
+    if (block.type === 'code_block') {
+      parts.push(block.value.replace(/\s+/g, ' ').trim());
+    } else if (block.type === 'list') {
       for (const item of block.items) {
         parts.push(inlinesToPlainText(item));
       }
