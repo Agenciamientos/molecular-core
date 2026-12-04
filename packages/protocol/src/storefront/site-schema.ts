@@ -138,6 +138,64 @@ export const STOREFRONT_THEME_IDS = ['classic', 'warm', 'modern', 'dark', 'plum'
 export const StorefrontThemeIdSchema = z.enum(STOREFRONT_THEME_IDS);
 export type StorefrontThemeId = z.infer<typeof StorefrontThemeIdSchema>;
 
+export const POST_STATUSES = ['published', 'draft'] as const;
+export const PostStatusSchema = z.enum(POST_STATUSES);
+export type PostStatus = z.infer<typeof PostStatusSchema>;
+
+export const POST_COMMENTS_MODES = ['closed', 'moderated', 'open'] as const;
+export const PostCommentsModeSchema = z.enum(POST_COMMENTS_MODES);
+export type PostCommentsMode = z.infer<typeof PostCommentsModeSchema>;
+
+export const RESERVED_POST_SLUGS = new Set(['tag', 'feed', 'rss', 'atom', 'json']);
+
+export const PostSlugSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(1)
+  .max(80)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, {
+    message: 'Post slug must contain lowercase letters, numbers, and single hyphens only.',
+  })
+  .refine((slug) => !RESERVED_POST_SLUGS.has(slug), {
+    message: 'Post slug is reserved.',
+  });
+
+export const StorefrontPostsConfigSchema = z.object({
+  likesEnabled: z.boolean().default(false),
+  commentsMode: PostCommentsModeSchema.default('closed'),
+});
+export type StorefrontPostsConfig = z.infer<typeof StorefrontPostsConfigSchema>;
+
+export interface SignedPostCommentPayload {
+  spaceDid: string;
+  postId: string;
+  authorDid: string;
+  authorLabel: string;
+  authorHandle?: string;
+  body: string;
+  createdAt: string;
+  nonce: string;
+}
+
+/**
+ * Builds the canonical UTF-8 message bytes signed by a commenter's Ed25519 key.
+ */
+export function buildSignedPostCommentMessage(payload: SignedPostCommentPayload): Uint8Array {
+  const canonical = JSON.stringify([
+    'molecular:post-comment:v1',
+    payload.spaceDid,
+    payload.postId,
+    payload.authorDid,
+    payload.authorLabel,
+    payload.authorHandle ?? '',
+    payload.body,
+    payload.createdAt,
+    payload.nonce,
+  ]);
+  return new TextEncoder().encode(canonical);
+}
+
 export const SiteDocumentSchema = z.object({
   version: z.literal(1),
   spaceDid: DidKeySchema,
@@ -161,6 +219,8 @@ export const SiteDocumentSchema = z.object({
   contactEnabled: z.boolean().default(true),
   /** Optional toggle to show/hide Services & Booking schedule on the public page (defaults to true when services exist). */
   bookingsEnabled: z.boolean().optional(),
+  /** Space-level defaults for public posts (likes disabled and comments closed by default). */
+  posts: StorefrontPostsConfigSchema.optional(),
 });
 export type SiteDocument = z.infer<typeof SiteDocumentSchema>;
 

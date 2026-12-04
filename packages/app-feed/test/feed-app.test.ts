@@ -222,4 +222,63 @@ describe('@molecular/app-feed — Generic Group Chat & Public Message Feed', () 
       publicFeed.updatePost('nonexistent-id', { text: 'Nope' }),
     ).rejects.toThrow(/not found/i);
   });
+
+  it('supports custom slugs with uniqueness and reserved-word validation plus per-post engagement flags', async () => {
+    const alice = generateEd25519KeyPair();
+    const spaceKey = generateEd25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultActorDid: alice.did });
+    const space = await SpaceClient.createSpace({
+      store,
+      actor: alice,
+      spaceKeyPair: spaceKey,
+      dropboxPubKey: dropbox.publicKey,
+    });
+
+    const publicFeed = new FeedApp({ space, mode: 'public-read' });
+
+    const first = await publicFeed.post(
+      {
+        title: 'Launch Day',
+        slug: 'launch-day',
+        text: 'We are live!',
+        likesEnabled: true,
+        commentsMode: 'moderated',
+        status: 'draft',
+      },
+      1_700_000_100_000,
+    );
+    expect(first.slug).toBe('launch-day');
+    expect(first.likesEnabled).toBe(true);
+    expect(first.commentsMode).toBe('moderated');
+    expect(first.status).toBe('draft');
+
+    const bySlug = await publicFeed.getPostBySlug('launch-day');
+    expect(bySlug?.id).toBe(first.id);
+
+    // Duplicate slug is rejected
+    await expect(
+      publicFeed.post({ text: 'Another post', slug: 'launch-day' }, 1_700_000_101_000),
+    ).rejects.toThrow(/already in use/i);
+
+    // Reserved slug ('tag') is rejected
+    await expect(
+      publicFeed.post({ text: 'Collision', slug: 'tag' }, 1_700_000_102_000),
+    ).rejects.toThrow();
+
+    // Updating same post keeping its own slug succeeds
+    const updated = await publicFeed.updatePost(
+      first.id,
+      {
+        title: 'Launch Day (Updated)',
+        slug: 'launch-day',
+        text: 'Still live!',
+        likesEnabled: false,
+      },
+      1_700_000_103_000,
+    );
+    expect(updated.slug).toBe('launch-day');
+    expect(updated.likesEnabled).toBe(false);
+  });
 });

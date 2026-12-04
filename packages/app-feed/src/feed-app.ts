@@ -2,6 +2,9 @@ import type { SpaceClient } from '@molecular/core';
 import {
   AuthorRefSchema,
   isValidEd25519DidKey,
+  PostCommentsModeSchema,
+  PostSlugSchema,
+  PostStatusSchema,
   SafeHttpsUrlSchema,
   type SpaceChangeEvent,
 } from '@molecular/protocol';
@@ -22,12 +25,16 @@ export type FeedPostImage = z.infer<typeof FeedPostImageSchema>;
 
 export const FeedPostInputSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
+  slug: PostSlugSchema.optional(),
   text: z.string().trim().min(1).max(12_000),
   replyToId: z.string().min(1).max(120).optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
   authorLabel: z.string().trim().min(1).max(80).optional(),
   author: AuthorRefSchema.optional(),
   images: z.array(FeedPostImageSchema).max(4).optional(),
+  likesEnabled: z.boolean().optional(),
+  commentsMode: PostCommentsModeSchema.optional(),
+  status: PostStatusSchema.optional(),
 });
 export type FeedPostInput = z.infer<typeof FeedPostInputSchema>;
 
@@ -37,10 +44,14 @@ export const FeedPostRecordSchema = z.object({
   authorLabel: z.string().optional(),
   author: AuthorRefSchema.optional(),
   title: z.string().min(1).max(160).optional(),
+  slug: PostSlugSchema.optional(),
   text: z.string().min(1),
   replyToId: z.string().optional(),
   tags: z.array(z.string()).default([]),
   images: z.array(FeedPostImageSchema).max(4).default([]),
+  likesEnabled: z.boolean().optional(),
+  commentsMode: PostCommentsModeSchema.optional(),
+  status: PostStatusSchema.default('published'),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime().optional(),
 });
@@ -82,6 +93,14 @@ export class FeedApp {
     this.mode = options.mode;
   }
 
+  private async assertUniqueSlug(slug: string, excludePostId?: string): Promise<void> {
+    const existingPosts = await this.listPosts();
+    const conflict = existingPosts.find((p) => p.slug === slug && p.id !== excludePostId);
+    if (conflict) {
+      throw new Error(`Post slug "${slug}" is already in use.`);
+    }
+  }
+
   public async post(
     input: FeedPostInput,
     nowMs: number = Date.now(),
@@ -92,6 +111,9 @@ export class FeedApp {
         'Public CDN images cannot be attached to private encrypted feed channels.',
       );
     }
+    if (validated.slug) {
+      await this.assertUniqueSlug(validated.slug);
+    }
 
     const id = createSortablePostId(nowMs);
     const record: FeedPostRecord = FeedPostRecordSchema.parse({
@@ -100,10 +122,14 @@ export class FeedApp {
       ...(validated.authorLabel ? { authorLabel: validated.authorLabel } : {}),
       ...(validated.author ? { author: validated.author } : {}),
       ...(validated.title ? { title: validated.title } : {}),
+      ...(validated.slug ? { slug: validated.slug } : {}),
       text: validated.text,
       ...(validated.replyToId ? { replyToId: validated.replyToId } : {}),
       tags: validated.tags ?? [],
       images: validated.images ?? [],
+      ...(validated.likesEnabled !== undefined ? { likesEnabled: validated.likesEnabled } : {}),
+      ...(validated.commentsMode !== undefined ? { commentsMode: validated.commentsMode } : {}),
+      status: validated.status ?? 'published',
       createdAt: new Date(nowMs).toISOString(),
     });
 
@@ -127,6 +153,9 @@ export class FeedApp {
         'Public CDN images cannot be attached to private encrypted feed channels.',
       );
     }
+    if (validated.slug) {
+      await this.assertUniqueSlug(validated.slug, existing.id);
+    }
 
     const updated: FeedPostRecord = FeedPostRecordSchema.parse({
       id: existing.id,
@@ -142,10 +171,14 @@ export class FeedApp {
           ? { author: existing.author }
           : {}),
       ...(validated.title ? { title: validated.title } : {}),
+      ...(validated.slug ? { slug: validated.slug } : {}),
       text: validated.text,
       ...(existing.replyToId ? { replyToId: existing.replyToId } : {}),
       tags: validated.tags ?? [],
       images: validated.images ?? [],
+      ...(validated.likesEnabled !== undefined ? { likesEnabled: validated.likesEnabled } : {}),
+      ...(validated.commentsMode !== undefined ? { commentsMode: validated.commentsMode } : {}),
+      status: validated.status ?? existing.status,
       createdAt: existing.createdAt,
       updatedAt: new Date(nowMs).toISOString(),
     });
@@ -160,6 +193,15 @@ export class FeedApp {
       return null;
     }
     return FeedPostRecordSchema.parse(raw);
+  }
+
+  public async getPostBySlug(slug: string): Promise<FeedPostRecord | null> {
+    const parsedSlug = PostSlugSchema.safeParse(slug);
+    if (!parsedSlug.success) {
+      return null;
+    }
+    const posts = await this.listPosts();
+    return posts.find((p) => p.slug === parsedSlug.data) ?? null;
   }
 
   public async listPosts(options?: ListFeedOptions): Promise<FeedPostRecord[]> {
