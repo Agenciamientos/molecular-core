@@ -255,4 +255,39 @@ describe('SpaceClient (app-neutral substrate)', () => {
     const listedAll = await memberWithHistory.listAppJson<{ name: string }>('files', 'private');
     expect(listedAll.map((r) => r.id).sort()).toEqual(['post-join', 'pre-join']);
   });
+
+  it('blocks unauthorized local writes before mutating the Willow store (Stage 17e)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+    const outsider = generateEd25519KeyPair();
+    const outsiderX25519 = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    const outsiderClient = new SpaceClient({
+      store,
+      actor: outsider,
+      actorX25519: outsiderX25519,
+    });
+
+    await expect(
+      outsiderClient.putAppJson('storefront', 'site.json', { name: 'Spoofed' }, 'public-read'),
+    ).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+    await expect(
+      outsiderClient.putAppJson('notes', 'secret', { text: 'nope' }, 'private'),
+    ).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+    await expect(outsiderClient.deleteAppRecord('storefront', 'site.json')).rejects.toThrow(
+      /UNAUTHORIZED_WRITER/,
+    );
+    expect(await store.get('/apps/storefront/site.json')).toBeNull();
+  });
 });

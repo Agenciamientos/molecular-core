@@ -585,12 +585,23 @@ export class SpaceClient {
     });
   }
 
+  private async assertActiveWriter(): Promise<MaterializedSpaceState> {
+    const state = await this.loadState();
+    if (state.revokedDids.has(this.actor.did) || !state.members.has(this.actor.did)) {
+      throw new Error(
+        `UNAUTHORIZED_WRITER: Local actor ${this.actor.did} is not an active authorized member of ${this.spaceDid}.`,
+      );
+    }
+    return state;
+  }
+
   public async putAppJson(
     appId: string,
     recordId: string,
     data: unknown,
     mode: 'public-read' | 'private',
   ): Promise<void> {
+    const state = await this.assertActiveWriter();
     const path = appRecordPath(appId, recordId);
     const jsonBytes = utf8ToBytes(JSON.stringify(data));
 
@@ -599,7 +610,6 @@ export class SpaceClient {
       return;
     }
 
-    const state = await this.loadState();
     if (state.currentEpochId < 1) {
       throw new Error('Space has no active encryption epoch; run key.rotate first.');
     }
@@ -673,6 +683,7 @@ export class SpaceClient {
   }
 
   public async deleteAppRecord(appId: string, recordId: string): Promise<void> {
+    await this.assertActiveWriter();
     await this.store.delete(appRecordPath(appId, recordId));
   }
 
