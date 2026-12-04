@@ -17,6 +17,7 @@ import type { ControlPlaneDb, SpaceRow } from '../db/control-plane.js';
 import { withTransaction } from '../db/sqlite.js';
 import { hashVoucherCode } from '../db/vouchers.js';
 import { type HandleRegistrySigner, RESERVED_SUBDOMAINS } from '../handles/registry-signer.js';
+import type { ObjectStorageAdapter } from '../media/object-storage.js';
 import type { SpaceStoreManager } from '../storage/space-store-manager.js';
 import {
   buildCustomDomainDnsInstructions,
@@ -115,12 +116,20 @@ export function registerSpaceRoutes(
     authService: AuthService;
     spaceStoreManager: SpaceStoreManager;
     handleRegistrySigner: HandleRegistrySigner;
+    objectStorage?: ObjectStorageAdapter;
     dnsResolver?: CustomDomainDnsResolver;
     now?: () => number;
   },
 ): void {
-  const { config, controlDb, authService, spaceStoreManager, handleRegistrySigner, dnsResolver } =
-    deps;
+  const {
+    config,
+    controlDb,
+    authService,
+    spaceStoreManager,
+    handleRegistrySigner,
+    objectStorage,
+    dnsResolver,
+  } = deps;
   const nowMs = deps.now ?? (() => Date.now());
   const toSpaceResponse = (row: SpaceRow, nowIso: string) =>
     serializeSpace(row, controlDb, handleRegistrySigner, config.cnameTarget, nowIso);
@@ -268,6 +277,43 @@ export function registerSpaceRoutes(
     return reply.code(200).send({ spaces });
   });
 
+  app.get<{ Params: { spaceDid: string } }>('/api/v1/spaces/:spaceDid', async (req, reply) => {
+    if (!assertCoreHost(req, reply, config, controlDb)) return;
+    const auth = requireAuth(req, reply, authService);
+    if (!auth) return;
+
+    const spaceDid = decodeURIComponent(req.params.spaceDid);
+    const space = controlDb.findSpaceByDid(spaceDid);
+    if (!space || space.status !== 'active') {
+      return reply.code(404).send({
+        code: 'SPACE_NOT_FOUND',
+        message: 'Space not found.',
+      });
+    }
+
+    const nowIso = new Date(nowMs()).toISOString();
+    if (space.account_id === auth.account.id) {
+      return reply.code(200).send(toSpaceResponse(space, nowIso));
+    }
+
+    if ((space.kind ?? 'homestead') === 'chat') {
+      return reply.code(404).send({
+        code: 'SPACE_NOT_FOUND',
+        message: 'Space not found.',
+      });
+    }
+
+    // Non-owner members (e.g. invited collaborators/stewards) receive only public routing metadata.
+    return reply.code(200).send({
+      spaceDid: space.space_did,
+      kind: space.kind ?? 'homestead',
+      subdomain: space.subdomain,
+      customDomain: space.custom_domain,
+      customDomainStatus: space.custom_domain_status ?? null,
+      status: space.status,
+    });
+  });
+
   app.post(
     '/api/v1/spaces',
     {
@@ -291,7 +337,7 @@ export function registerSpaceRoutes(
 
     const { spaceDid, subdomain, kind: requestedKind, nvmeCapBytes } = parsed.data;
     const spaceKind = requestedKind ?? 'homestead';
-    const effectiveSubdomain = spaceKind === 'homestead' ? subdomain : undefined;
+    const effectiveSubdomain = spaceKind === 'chat' ? undefined : subdomain;
     const effectiveNvmeCapBytes =
       nvmeCapBytes !== undefined
         ? nvmeCapBytes
@@ -491,6 +537,12 @@ export function registerSpaceRoutes(
         return reply.code(404).send({
           code: 'SPACE_NOT_FOUND',
           message: 'Space not found for this account.',
+        });
+      }
+      if ((space.kind ?? 'homestead') === 'chat') {
+        return reply.code(400).send({
+          code: 'INVALID_SPACE_KIND',
+          message: 'Public handles cannot be claimed for conversation Spaces.',
         });
       }
 
@@ -721,10 +773,10 @@ export function registerSpaceRoutes(
           message: 'Space not found for this account.',
         });
       }
-      if ((space.kind ?? 'homestead') !== 'homestead') {
+      if ((space.kind ?? 'homestead') === 'chat') {
         return reply.code(400).send({
           code: 'INVALID_SPACE_KIND',
-          message: 'Custom domains can only be attached to primary storefront Spaces.',
+          message: 'Custom domains cannot be attached to conversation Spaces.',
         });
       }
 
@@ -851,6 +903,48 @@ export function registerSpaceRoutes(
       const nowIso = new Date(nowMs()).toISOString();
       const updated = controlDb.clearSpaceCustomDomain(spaceDid, nowIso);
       return reply.code(200).send(toSpaceResponse(updated!, nowIso));
+    },
+  );
+
+  app.delete<{ Params: { spaceDid: string } }>(
+    '/api/v1/spaces/:spaceDid',
+    async (req, reply) => {
+      if (!assertCoreHost(req, reply, config, controlDb)) return;
+      const auth = requireAuth(req, reply, authService);
+      if (!auth) return;
+
+      const spaceDid = decodeURIComponent(req.params.spaceDid);
+      const space = controlDb.findSpaceByDid(spaceDid);
+      if (!space || space.account_id !== auth.account.id || space.status !== 'active') {
+        return reply.code(404).send({
+          code: 'SPACE_NOT_FOUND',
+          message: 'Space not found for this account.',
+        });
+      }
+      if ((space.kind ?? 'homestead') === 'homestead') {
+        return reply.code(400).send({
+          code: 'CANNOT_DELETE_PERSONAL_SPACE',
+          message: 'Your permanent Personal Space cannot be deleted directly.',
+        });
+      }
+
+      if (objectStorage) {
+        const assets = controlDb.listMediaAssetsBySpace(spaceDid);
+        for (const asset of assets) {
+          await objectStorage.deleteObject(asset.s3_key).catch(() => {});
+        }
+      }
+
+      await spaceStoreManager.purgeSpaceData(spaceDid);
+      withTransaction(controlDb.db, () => {
+        controlDb.db.prepare('DELETE FROM spaces WHERE space_did = ?').run(spaceDid);
+      });
+
+      return reply.code(200).send({
+        deleted: true,
+        spaceDid,
+        quota: controlDb.getAccountQuota(auth.account.id),
+      });
     },
   );
 }

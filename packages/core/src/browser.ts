@@ -60,3 +60,35 @@ export function createBrowserWillowSpaceStore(
     isAuthorizedWriter: options.isAuthorizedWriter,
   });
 }
+
+function deleteIdbDatabase(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    const idb = globalThis.indexedDB;
+    if (!idb) {
+      resolve();
+      return;
+    }
+    try {
+      const req = idb.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * Deletes the browser IndexedDB databases (`kv` and `payloads`) for a single Space.
+ * Call only after closing any active `WillowSpaceStore` handle for `spaceDid`.
+ */
+export async function deleteBrowserWillowSpaceStore(
+  spaceDid: string,
+  dbPrefix = 'molecular_willow_v2',
+): Promise<void> {
+  await Promise.all([
+    deleteIdbDatabase(safeIdbName(dbPrefix, spaceDid, 'kv')),
+    deleteIdbDatabase(safeIdbName(dbPrefix, spaceDid, 'payloads')),
+  ]);
+}

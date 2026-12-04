@@ -18,12 +18,16 @@ import {
   buildWsCapAuthMessage,
   type CustomDomainResponse,
   CustomDomainResponseSchema,
+  type DeleteSpaceResponse,
+  DeleteSpaceResponseSchema,
   PruneResponseSchema,
   QuotaStatusSchema,
   type RedeemVoucherResponse,
   RedeemVoucherResponseSchema,
   type SpaceInfo,
   SpaceInfoSchema,
+  type SpaceLookupResponse,
+  SpaceLookupResponseSchema,
   SpaceListResponseSchema,
   type WsClientFrame,
   WsServerFrameSchema,
@@ -143,6 +147,22 @@ export class WebSocketRelaySyncShim implements RelaySyncShim {
   public async listSpaces(): Promise<SpaceInfo[]> {
     const res = await this.httpClient.requestJson('GET', '/api/v1/spaces', SpaceListResponseSchema);
     return res.spaces;
+  }
+
+  public async getSpaceInfo(spaceDid: string): Promise<SpaceLookupResponse> {
+    return this.httpClient.requestJson(
+      'GET',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}`,
+      SpaceLookupResponseSchema,
+    );
+  }
+
+  public async deleteSpace(spaceDid: string): Promise<DeleteSpaceResponse> {
+    return this.httpClient.requestJson(
+      'DELETE',
+      `/api/v1/spaces/${encodeURIComponent(spaceDid)}`,
+      DeleteSpaceResponseSchema,
+    );
   }
 
   public async claimHandle(spaceDid: string, handle: string): Promise<SpaceInfo> {

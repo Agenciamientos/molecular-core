@@ -193,6 +193,7 @@ export async function createMolecularServer(
     authService,
     spaceStoreManager,
     handleRegistrySigner,
+    objectStorage,
     dnsResolver: options.dnsResolver,
     now: options.now,
   });

@@ -95,19 +95,29 @@ export function roleToCapabilities(
 export interface GroupMemberCapabilitiesOptions {
   role: SpaceRole;
   memberDid: string;
+  /**
+   * Optional explicit app IDs this member can read. When omitted, defaults to
+   * `app:*` (`app/read`) for backward compatibility. When provided, only listed
+   * apps (plus `catalog`, `writeApps`, `ownOnlyApps`, and `publishApps`) get
+   * `app/read` grants so scoped collaborators (e.g. Site Editors) stay isolated.
+   */
+  readApps?: readonly string[];
   /** App IDs where this member has full `app/write` access (empty = Read-Only). */
   writeApps?: readonly string[];
   /** Optional app IDs where this member can only write under `/apps/<appId>/by/<memberDid>/*`. */
   ownOnlyApps?: readonly string[];
+  /** Optional public-facing app IDs (e.g. `storefront`, `feed`) granted both `app/write` and `app/publish`. */
+  publishApps?: readonly string[];
   /** Allow decrypting Space Drop-Box items (defaults to false for non-stewards). */
   allowDropboxDecrypt?: boolean;
 }
 
 /**
- * Builds granular capability grants for a Group Space member (Stage 10b):
+ * Builds granular capability grants for a Group Space member (Stage 10b / Stage 17a):
  * - `steward` receives full governance & app wildcard grants.
- * - `member` / `guest` receive read-only `app:*` baseline plus explicit per-app or
- *   per-member subpath (`app:<appId>/by/<memberDid>`) write grants.
+ * - `member` / `guest` receive either `app:*` read or explicit narrowed `readApps`
+ *   grants, plus per-app write/publish or per-member subpath (`app:<appId>/by/<memberDid>`)
+ *   write grants.
  */
 export function buildGroupMemberCapabilities(
   options: GroupMemberCapabilitiesOptions,
@@ -116,17 +126,37 @@ export function buildGroupMemberCapabilities(
     return roleToCapabilities('steward');
   }
 
-  const grants: CapabilityGrant[] = [{ with: 'app:*', can: 'app/read' }];
+  const grants: CapabilityGrant[] = [];
+  if (options.readApps === undefined) {
+    grants.push({ with: 'app:*', can: 'app/read' });
+  } else {
+    const readSet = new Set<string>(['catalog']);
+    for (const list of [
+      options.readApps,
+      options.writeApps,
+      options.ownOnlyApps,
+      options.publishApps,
+    ]) {
+      for (const appId of list ?? []) {
+        const trimmed = appId.trim();
+        if (trimmed) readSet.add(trimmed);
+      }
+    }
+    for (const appId of readSet) {
+      grants.push({ with: `app:${appId}`, can: 'app/read' });
+    }
+  }
+
   if (options.role === 'guest') {
     return grants;
   }
 
   const ownOnlySet = new Set(options.ownOnlyApps ?? []);
-  const seen = new Set<string>();
+  const seenWrite = new Set<string>();
   for (const appId of options.writeApps ?? []) {
     const trimmed = appId.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
+    if (!trimmed || seenWrite.has(trimmed)) continue;
+    seenWrite.add(trimmed);
     if (ownOnlySet.has(trimmed)) {
       grants.push({ with: `app:${trimmed}/by/${options.memberDid}`, can: 'app/write' });
     } else {
@@ -135,9 +165,21 @@ export function buildGroupMemberCapabilities(
   }
   for (const appId of ownOnlySet) {
     const trimmed = appId.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
+    if (!trimmed || seenWrite.has(trimmed)) continue;
+    seenWrite.add(trimmed);
     grants.push({ with: `app:${trimmed}/by/${options.memberDid}`, can: 'app/write' });
+  }
+
+  const seenPublish = new Set<string>();
+  for (const appId of options.publishApps ?? []) {
+    const trimmed = appId.trim();
+    if (!trimmed || seenPublish.has(trimmed)) continue;
+    seenPublish.add(trimmed);
+    if (!seenWrite.has(trimmed)) {
+      seenWrite.add(trimmed);
+      grants.push({ with: `app:${trimmed}`, can: 'app/write' });
+    }
+    grants.push({ with: `app:${trimmed}`, can: 'app/publish' });
   }
 
   if (options.allowDropboxDecrypt) {
@@ -231,7 +273,7 @@ export function grantCovers(parent: CapabilityGrant, child: CapabilityGrant): bo
 export function isPathCoveredByCapabilities(
   entryPath: string,
   caps: readonly CapabilityGrant[],
-  action: 'app/read' | 'app/write' = 'app/write',
+  action: 'app/read' | 'app/write' | 'app/publish' = 'app/write',
 ): boolean {
   if (entryPath.startsWith('/_meta/control')) {
     return caps.some(

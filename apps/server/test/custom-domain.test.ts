@@ -358,5 +358,53 @@ describe('Automated custom domain E2E lifecycle & Caddy On-Demand TLS gate', () 
       url: '/internal/caddy/tls-ask?domain=agenciamientos.org',
     });
     expect(askAdmin.statusCode).toBe(200);
+
+    // 10. Stage 17a: Group Spaces can claim handles, attach Pro custom domains, and expose public metadata via GET /api/v1/spaces/:spaceDid
+    const groupSpaceKey = generateEd25519KeyPair();
+    const createdGroup = await owner.relay.registerSpace({
+      spaceDid: groupSpaceKey.did,
+      kind: 'group',
+      subdomain: 'collective-site',
+    });
+    expect(createdGroup.kind).toBe('group');
+    expect(createdGroup.subdomain).toBe('collective-site');
+
+    const groupDomain = await owner.relay.setCustomDomain(
+      groupSpaceKey.did,
+      'www.collective-site.org',
+    );
+    expect(groupDomain.space.customDomain).toBe('www.collective-site.org');
+    expect(groupDomain.space.customDomainStatus).toBe('pending');
+
+    // Non-owner collaborator receives only public routing metadata (no accountId/DNS token)
+    const collaboratorLookup = await other.relay.getSpaceInfo(groupSpaceKey.did);
+    expect(collaboratorLookup.spaceDid).toBe(groupSpaceKey.did);
+    expect(collaboratorLookup.subdomain).toBe('collective-site');
+    expect(collaboratorLookup.customDomain).toBe('www.collective-site.org');
+    expect('accountId' in collaboratorLookup).toBe(false);
+
+    // Chat Spaces still cannot claim handles or attach custom domains
+    const chatSpaceKey = generateEd25519KeyPair();
+    const createdChat = await owner.relay.registerSpace({
+      spaceDid: chatSpaceKey.did,
+      kind: 'chat',
+      subdomain: 'ignored-chat-handle',
+    });
+    expect(createdChat.subdomain).toBeNull();
+    await expect(owner.relay.claimHandle(chatSpaceKey.did, 'chat-handle')).rejects.toThrow(
+      /conversation Spaces/i,
+    );
+    await expect(
+      owner.relay.setCustomDomain(chatSpaceKey.did, 'chat.example.org'),
+    ).rejects.toThrow(/conversation Spaces/i);
+
+    // 11. Owner can delete a Group Space (freeing its handle & custom domain), but cannot delete their Personal Space
+    await expect(owner.relay.deleteSpace(owner.spaceKey.did)).rejects.toThrow(
+      /Personal Space cannot be deleted/i,
+    );
+    const deletedGroup = await owner.relay.deleteSpace(groupSpaceKey.did);
+    expect(deletedGroup.deleted).toBe(true);
+    expect(deletedGroup.spaceDid).toBe(groupSpaceKey.did);
+    await expect(owner.relay.getSpaceInfo(groupSpaceKey.did)).rejects.toThrow(/Space not found/i);
   });
 });

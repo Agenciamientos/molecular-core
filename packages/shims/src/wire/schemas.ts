@@ -179,6 +179,26 @@ export const SpaceInfoSchema = z.object({
 });
 export type SpaceInfo = z.infer<typeof SpaceInfoSchema>;
 
+export const SpacePublicMetadataSchema = z.object({
+  spaceDid: DidKeySchema,
+  kind: SpaceKindSchema.optional(),
+  subdomain: z.string().nullable(),
+  customDomain: z.string().nullable(),
+  customDomainStatus: CustomDomainStatusSchema.nullable().optional(),
+  status: z.enum(['active', 'takedown']),
+});
+export type SpacePublicMetadata = z.infer<typeof SpacePublicMetadataSchema>;
+
+export const SpaceLookupResponseSchema = z.union([SpaceInfoSchema, SpacePublicMetadataSchema]);
+export type SpaceLookupResponse = z.infer<typeof SpaceLookupResponseSchema>;
+
+export const DeleteSpaceResponseSchema = z.object({
+  deleted: z.literal(true),
+  spaceDid: DidKeySchema,
+  quota: QuotaStatusSchema.nullable().optional(),
+});
+export type DeleteSpaceResponse = z.infer<typeof DeleteSpaceResponseSchema>;
+
 export const SpaceListResponseSchema = z.object({
   spaces: z.array(SpaceInfoSchema),
 });

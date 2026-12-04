@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { generateEd25519KeyPair, generateX25519KeyPair } from '../src/identity/derivation.js';
 import {
+  buildGroupMemberCapabilities,
+  isPathCoveredByCapabilities,
   issueCapabilityToken,
   roleToCapabilities,
   verifyCapabilityChain,
@@ -236,5 +238,55 @@ describe('Spec 02 — Spaces, Roles & Capabilities', () => {
     const encrypted = await encryptAppRecord(plaintext, unwrapped, ctx);
     const decrypted = await decryptAppRecord(encrypted, unwrapped, ctx);
     expect(decrypted).toEqual(plaintext);
+  });
+
+  it('builds narrowed readApps and publishApps capabilities for scoped collaborators (Stage 17a)', () => {
+    const member = generateEd25519KeyPair();
+
+    // Default behavior (readApps omitted) preserves app:* read
+    const defaultCaps = buildGroupMemberCapabilities({
+      role: 'member',
+      memberDid: member.did,
+      writeApps: ['group-feed'],
+    });
+    expect(isPathCoveredByCapabilities('/apps/files/item-1', defaultCaps, 'app/read')).toBe(true);
+    expect(isPathCoveredByCapabilities('/apps/group-feed/post-1', defaultCaps, 'app/write')).toBe(
+      true,
+    );
+    expect(isPathCoveredByCapabilities('/apps/storefront/site.json', defaultCaps, 'app/publish')).toBe(
+      false,
+    );
+
+    // Narrowed Site Editor collaborator: storefront + feed only (no inbox/files/discussion)
+    const siteEditorCaps = buildGroupMemberCapabilities({
+      role: 'member',
+      memberDid: member.did,
+      readApps: ['storefront', 'feed'],
+      publishApps: ['storefront', 'feed'],
+    });
+    expect(isPathCoveredByCapabilities('/apps/storefront/site.json', siteEditorCaps, 'app/read')).toBe(
+      true,
+    );
+    expect(
+      isPathCoveredByCapabilities('/apps/storefront/site.json', siteEditorCaps, 'app/write'),
+    ).toBe(true);
+    expect(
+      isPathCoveredByCapabilities('/apps/storefront/site.json', siteEditorCaps, 'app/publish'),
+    ).toBe(true);
+    expect(isPathCoveredByCapabilities('/apps/feed/post-1', siteEditorCaps, 'app/publish')).toBe(
+      true,
+    );
+    expect(isPathCoveredByCapabilities('/apps/catalog/enabled-apps', siteEditorCaps, 'app/read')).toBe(
+      true,
+    );
+    expect(isPathCoveredByCapabilities('/apps/inbox/msg-1', siteEditorCaps, 'app/read')).toBe(
+      false,
+    );
+    expect(isPathCoveredByCapabilities('/apps/files/doc.pdf', siteEditorCaps, 'app/read')).toBe(
+      false,
+    );
+    expect(isPathCoveredByCapabilities('/apps/group-feed/msg-1', siteEditorCaps, 'app/write')).toBe(
+      false,
+    );
   });
 });

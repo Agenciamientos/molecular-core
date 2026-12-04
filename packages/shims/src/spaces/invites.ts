@@ -103,6 +103,8 @@ export const GroupJoinApprovalBodySchema = z.object({
   capability: CapabilityTokenSchema,
   /** Optional historical epoch keys (`epochId -> base64url(32-byte key)`) for reading pre-join records. */
   historicalEpochKeys: z.record(z.string(), z.string().min(1)).optional(),
+  /** Optional Space Drop-Box X25519 private key (base64url) granted to stewards or members with `dropbox/decrypt`. */
+  dropboxPrivateKey: z.string().min(1).optional(),
   approvedAt: z.string().datetime(),
 });
 export type GroupJoinApprovalBody = z.infer<typeof GroupJoinApprovalBodySchema>;

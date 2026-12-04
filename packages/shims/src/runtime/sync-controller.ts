@@ -4,6 +4,7 @@ import type {
   QuotaStatus,
   RelaySyncShim,
   SpaceStore,
+  SyncTransport,
 } from '@molecular/protocol';
 
 export type SyncLifecycleState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -19,6 +20,8 @@ export interface SyncControllerSnapshot {
 export interface SyncControllerOptions {
   store: SpaceStore;
   relay: RelaySyncShim;
+  /** Optional custom transport connector (e.g. capability-authenticated `/ws/sync` for joined Spaces). */
+  connectTransport?: () => Promise<SyncTransport>;
   dropBox?: DropBoxShim;
   /** Callback invoked for each pulled Drop-Box item; returning true sends signed ACK. */
   onDropBoxItem?: (item: BufferedDropBoxItem) => Promise<boolean>;
@@ -44,6 +47,7 @@ export interface SyncControllerOptions {
 export class SyncController {
   private readonly store: SpaceStore;
   private readonly relay: RelaySyncShim;
+  private readonly connectTransport?: () => Promise<SyncTransport>;
   private readonly dropBox?: DropBoxShim;
   private readonly onDropBoxItem?: (item: BufferedDropBoxItem) => Promise<boolean>;
   private readonly windowTarget?: SyncControllerOptions['windowTarget'];
@@ -84,6 +88,7 @@ export class SyncController {
   constructor(options: SyncControllerOptions) {
     this.store = options.store;
     this.relay = options.relay;
+    this.connectTransport = options.connectTransport;
     this.dropBox = options.dropBox;
     this.onDropBoxItem = options.onDropBoxItem;
     this.windowTarget =
@@ -176,7 +181,9 @@ export class SyncController {
     const task = (async () => {
       this.update({ status: 'syncing', lastError: null });
       try {
-        const transport = await this.relay.connect([this.store.spaceDid]);
+        const transport = this.connectTransport
+          ? await this.connectTransport()
+          : await this.relay.connect([this.store.spaceDid]);
         try {
           await this.store.sync(transport);
         } finally {
