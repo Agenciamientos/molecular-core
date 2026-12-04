@@ -134,9 +134,108 @@ export const StorefrontNavItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type StorefrontNavItem = z.infer<typeof StorefrontNavItemSchema>;
 
-export const STOREFRONT_THEME_IDS = ['classic', 'warm', 'modern', 'dark', 'plum', 'mono'] as const;
+export const STOREFRONT_GALLERY_THEME_IDS = [
+  'classic',
+  'swiss',
+  'glass',
+  'bento',
+  'terminal',
+  'editorial',
+  'brutalist',
+] as const;
+export const StorefrontGalleryThemeIdSchema = z.enum(STOREFRONT_GALLERY_THEME_IDS);
+export type StorefrontGalleryThemeId = z.infer<typeof StorefrontGalleryThemeIdSchema>;
+
+export const LEGACY_STOREFRONT_THEME_IDS = ['warm', 'modern', 'dark', 'plum', 'mono'] as const;
+export type LegacyStorefrontThemeId = (typeof LEGACY_STOREFRONT_THEME_IDS)[number];
+
+export const STOREFRONT_THEME_IDS = [
+  ...STOREFRONT_GALLERY_THEME_IDS,
+  ...LEGACY_STOREFRONT_THEME_IDS,
+] as const;
 export const StorefrontThemeIdSchema = z.enum(STOREFRONT_THEME_IDS);
 export type StorefrontThemeId = z.infer<typeof StorefrontThemeIdSchema>;
+
+export const STOREFRONT_PALETTE_IDS = [
+  // Classic (Generic)
+  'classic',
+  'warm',
+  'modern',
+  'dark',
+  'plum',
+  'mono',
+  // Swiss Flat
+  'alabaster',
+  'obsidian',
+  'cobalt',
+  'vermilion',
+  // Frosted Glass
+  'aurora',
+  'midnight',
+  'rosewater',
+  'arctic',
+  // Soft Bento
+  'cloud',
+  'graphite',
+  'sage',
+  'sand',
+  // Technical / Sci-Fi HUD
+  'phosphor',
+  'cyber',
+  'amber',
+  'blueprint',
+  // Warm Studio / Editorial
+  'linen',
+  'espresso',
+  'botanical',
+  'ink',
+  // Neo-Brutalist
+  'acid',
+  'paper',
+  'cobalt-pop',
+  'night-volt',
+] as const;
+export const StorefrontPaletteIdSchema = z.enum(STOREFRONT_PALETTE_IDS);
+export type StorefrontPaletteId = z.infer<typeof StorefrontPaletteIdSchema>;
+
+export const STOREFRONT_THEME_PALETTES: Readonly<
+  Record<StorefrontGalleryThemeId, readonly StorefrontPaletteId[]>
+> = {
+  classic: ['classic', 'warm', 'modern', 'dark', 'plum', 'mono'],
+  swiss: ['alabaster', 'obsidian', 'cobalt', 'vermilion'],
+  glass: ['aurora', 'midnight', 'rosewater', 'arctic'],
+  bento: ['cloud', 'graphite', 'sage', 'sand'],
+  terminal: ['phosphor', 'cyber', 'amber', 'blueprint'],
+  editorial: ['linen', 'espresso', 'botanical', 'ink'],
+  brutalist: ['acid', 'paper', 'cobalt-pop', 'night-volt'],
+};
+
+const LEGACY_THEME_SET: ReadonlySet<string> = new Set(LEGACY_STOREFRONT_THEME_IDS);
+
+/**
+ * Resolves a stored `(theme, palette)` pair to a canonical gallery theme and
+ * valid palette for that theme, preserving full backward compatibility with
+ * legacy theme ids (`warm`, `modern`, `dark`, `plum`, `mono`).
+ */
+export function resolveStorefrontThemeSelection(
+  theme?: StorefrontThemeId,
+  palette?: StorefrontPaletteId,
+): { theme: StorefrontGalleryThemeId; palette: StorefrontPaletteId } {
+  if (theme && LEGACY_THEME_SET.has(theme)) {
+    const allowed = STOREFRONT_THEME_PALETTES.classic;
+    const resolvedPalette =
+      palette && allowed.includes(palette) ? palette : (theme as StorefrontPaletteId);
+    return { theme: 'classic', palette: resolvedPalette };
+  }
+  const galleryTheme: StorefrontGalleryThemeId =
+    theme && theme in STOREFRONT_THEME_PALETTES
+      ? (theme as StorefrontGalleryThemeId)
+      : 'classic';
+  const allowed = STOREFRONT_THEME_PALETTES[galleryTheme];
+  const resolvedPalette =
+    palette && allowed.includes(palette) ? palette : allowed[0]!;
+  return { theme: galleryTheme, palette: resolvedPalette };
+}
 
 export const POST_STATUSES = ['published', 'draft'] as const;
 export const PostStatusSchema = z.enum(POST_STATUSES);
@@ -209,6 +308,7 @@ export const SiteDocumentSchema = z.object({
     logoUrl: SafeHttpsUrlSchema.optional(),
     coverImageUrl: SafeHttpsUrlSchema.optional(),
     theme: StorefrontThemeIdSchema.optional(),
+    palette: StorefrontPaletteIdSchema.optional(),
   }),
   services: z.array(StorefrontServiceSchema).max(50),
   openingHours: z.array(OpeningHoursSchema).max(14),
