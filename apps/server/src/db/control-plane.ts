@@ -89,6 +89,24 @@ export interface AuthChallengeRow {
   created_at: string;
 }
 
+export type PostCommentStatus = 'pending' | 'approved' | 'rejected';
+
+export interface PostCommentRow {
+  id: string;
+  space_did: string;
+  post_id: string;
+  author_did: string;
+  author_label: string;
+  author_handle: string | null;
+  body: string;
+  signature: string;
+  nonce: string;
+  status: PostCommentStatus;
+  ip_hash: string;
+  created_at: string;
+  moderated_at: string | null;
+}
+
 export interface SessionRow {
   token_hash: string;
   account_id: string;
@@ -1793,6 +1811,209 @@ export class ControlPlaneDb {
       this.db.prepare('DELETE FROM device_pairing_handoffs WHERE token_hash = ?').run(tokenHash);
       return row;
     });
+  }
+
+  // --- Public Post Likes (Session-deduplicated + IP-capped shim) ---
+
+  public countPostLikes(spaceDid: string, postId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM post_likes WHERE space_did = ? AND post_id = ?')
+      .get(spaceDid, postId) as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  public listPostLikeCountsForSpace(spaceDid: string): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        'SELECT post_id, COUNT(*) AS cnt FROM post_likes WHERE space_did = ? GROUP BY post_id',
+      )
+      .all(spaceDid) as Array<{ post_id: string; cnt: number }>;
+    const result = new Map<string, number>();
+    for (const row of rows) {
+      result.set(row.post_id, Number(row.cnt));
+    }
+    return result;
+  }
+
+  public hasSessionLikedPost(spaceDid: string, postId: string, sessionHash: string): boolean {
+    const row = this.db
+      .prepare(
+        'SELECT 1 AS ok FROM post_likes WHERE space_did = ? AND post_id = ? AND session_hash = ?',
+      )
+      .get(spaceDid, postId, sessionHash) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  /**
+   * Atomically toggles a session's like on a post.
+   * Always permits unliking; enforces `maxLikesPerIpPerPost` when adding a new like.
+   */
+  public togglePostLike(input: {
+    spaceDid: string;
+    postId: string;
+    sessionHash: string;
+    ipHash: string;
+    maxLikesPerIpPerPost: number;
+    nowIso?: string;
+  }): { liked: boolean; count: number; ipLimited: boolean } {
+    const now = input.nowIso ?? new Date().toISOString();
+    return withTransaction(this.db, () => {
+      const existing = this.db
+        .prepare(
+          'SELECT 1 AS ok FROM post_likes WHERE space_did = ? AND post_id = ? AND session_hash = ?',
+        )
+        .get(input.spaceDid, input.postId, input.sessionHash) as { ok: number } | undefined;
+
+      if (existing) {
+        this.db
+          .prepare(
+            'DELETE FROM post_likes WHERE space_did = ? AND post_id = ? AND session_hash = ?',
+          )
+          .run(input.spaceDid, input.postId, input.sessionHash);
+        return {
+          liked: false,
+          count: this.countPostLikes(input.spaceDid, input.postId),
+          ipLimited: false,
+        };
+      }
+
+      const ipCountRow = this.db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM post_likes WHERE space_did = ? AND post_id = ? AND ip_hash = ?',
+        )
+        .get(input.spaceDid, input.postId, input.ipHash) as { cnt: number };
+      if (Number(ipCountRow.cnt) >= input.maxLikesPerIpPerPost) {
+        return {
+          liked: false,
+          count: this.countPostLikes(input.spaceDid, input.postId),
+          ipLimited: true,
+        };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO post_likes (space_did, post_id, session_hash, ip_hash, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(input.spaceDid, input.postId, input.sessionHash, input.ipHash, now);
+
+      return {
+        liked: true,
+        count: this.countPostLikes(input.spaceDid, input.postId),
+        ipLimited: false,
+      };
+    });
+  }
+
+  // --- Signed Public Post Comments ---
+
+  public insertPostComment(input: {
+    id: string;
+    spaceDid: string;
+    postId: string;
+    authorDid: string;
+    authorLabel: string;
+    authorHandle?: string | null;
+    body: string;
+    signature: string;
+    nonce: string;
+    status: PostCommentStatus;
+    ipHash: string;
+    createdAt: string;
+  }): PostCommentRow {
+    this.db
+      .prepare(
+        `INSERT INTO post_comments (
+           id, space_did, post_id, author_did, author_label, author_handle,
+           body, signature, nonce, status, ip_hash, created_at, moderated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.spaceDid,
+        input.postId,
+        input.authorDid,
+        input.authorLabel,
+        input.authorHandle ?? null,
+        input.body,
+        input.signature,
+        input.nonce,
+        input.status,
+        input.ipHash,
+        input.createdAt,
+        input.status === 'approved' ? input.createdAt : null,
+      );
+    return this.db
+      .prepare('SELECT * FROM post_comments WHERE id = ?')
+      .get(input.id) as unknown as PostCommentRow;
+  }
+
+  public listApprovedPostComments(
+    spaceDid: string,
+    postId: string,
+    limit = 200,
+  ): PostCommentRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM post_comments
+         WHERE space_did = ? AND post_id = ? AND status = 'approved'
+         ORDER BY created_at ASC
+         LIMIT ?`,
+      )
+      .all(spaceDid, postId, limit) as unknown as PostCommentRow[];
+  }
+
+  public listPostCommentsForSpace(
+    spaceDid: string,
+    status?: PostCommentStatus,
+    limit = 200,
+  ): PostCommentRow[] {
+    if (status) {
+      return this.db
+        .prepare(
+          `SELECT * FROM post_comments
+           WHERE space_did = ? AND status = ?
+           ORDER BY created_at DESC
+           LIMIT ?`,
+        )
+        .all(spaceDid, status, limit) as unknown as PostCommentRow[];
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM post_comments
+         WHERE space_did = ?
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(spaceDid, limit) as unknown as PostCommentRow[];
+  }
+
+  public moderatePostComment(
+    spaceDid: string,
+    commentId: string,
+    status: 'approved' | 'rejected',
+    nowIso: string = new Date().toISOString(),
+  ): PostCommentRow | null {
+    const res = this.db
+      .prepare(
+        `UPDATE post_comments
+         SET status = ?, moderated_at = ?
+         WHERE space_did = ? AND id = ?`,
+      )
+      .run(status, nowIso, spaceDid, commentId);
+    if (Number(res.changes) === 0) {
+      return null;
+    }
+    return this.db
+      .prepare('SELECT * FROM post_comments WHERE space_did = ? AND id = ?')
+      .get(spaceDid, commentId) as unknown as PostCommentRow;
+  }
+
+  public deletePostComment(spaceDid: string, commentId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM post_comments WHERE space_did = ? AND id = ?')
+      .run(spaceDid, commentId);
+    return Number(res.changes) > 0;
   }
 
   public sweepExpired(nowIso: string = new Date().toISOString()): {

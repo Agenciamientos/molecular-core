@@ -89,6 +89,8 @@ export {
   type MediaUploadGrantRow,
   type PlanVoucherRow,
   type PlanVoucherStatus,
+  type PostCommentRow,
+  type PostCommentStatus,
   type PushSubscriptionRow,
   type ServerStats,
   type SessionRow,

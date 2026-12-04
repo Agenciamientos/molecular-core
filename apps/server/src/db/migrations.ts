@@ -288,6 +288,49 @@ const CONTROL_PLANE_MIGRATIONS: Migration[] = [
          AND custom_domain_status IS NULL;
     `,
   },
+  {
+    version: 10,
+    name: '010_post_likes',
+    sql: `
+      CREATE TABLE IF NOT EXISTS post_likes (
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        post_id TEXT NOT NULL,
+        session_hash TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (space_did, post_id, session_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_post_likes_space_post ON post_likes(space_did, post_id);
+      CREATE INDEX IF NOT EXISTS idx_post_likes_ip ON post_likes(space_did, post_id, ip_hash);
+    `,
+  },
+  {
+    version: 11,
+    name: '011_post_comments',
+    sql: `
+      CREATE TABLE IF NOT EXISTS post_comments (
+        id TEXT PRIMARY KEY,
+        space_did TEXT NOT NULL REFERENCES spaces(space_did) ON DELETE CASCADE,
+        post_id TEXT NOT NULL,
+        author_did TEXT NOT NULL,
+        author_label TEXT NOT NULL,
+        author_handle TEXT,
+        body TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
+        ip_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        moderated_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_post_comments_space_post_status
+        ON post_comments(space_did, post_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_post_comments_space_status
+        ON post_comments(space_did, status, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_post_comments_nonce
+        ON post_comments(space_did, post_id, author_did, nonce);
+    `,
+  },
 ];
 
 export function runControlPlaneMigrations(db: DatabaseSync): void {

@@ -35,6 +35,7 @@ import { registerDevicePairingRoutes } from './routes/device-pairing.js';
 import { registerDiscoveryRoutes } from './routes/discovery.js';
 import { registerDropBoxRoutes } from './routes/dropbox.js';
 import { registerMediaRoutes } from './routes/media.js';
+import { registerPostEngagementRoutes } from './routes/post-engagement.js';
 import { registerSpaceRoutes } from './routes/spaces.js';
 import { registerSyncWsRoute } from './routes/sync-ws.js';
 import { SpaceStoreManager } from './storage/space-store-manager.js';
@@ -208,6 +209,12 @@ export async function createMolecularServer(
     spaceStoreManager,
     botChallengeVerifier,
     pushSender,
+  });
+  registerPostEngagementRoutes(app, {
+    config,
+    controlDb,
+    authService,
+    spaceStoreManager,
   });
   registerChatInviteRoutes(app, {
     config,
