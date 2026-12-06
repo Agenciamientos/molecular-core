@@ -1,4 +1,23 @@
 export {
+  createStarterDatabaseBody,
+  type DocDatabaseDocument,
+  type DocDbFieldSchema,
+  type DocDbRecord,
+  type DocDbSchema,
+  type DocViewLayout,
+  type DocViewSpec,
+  type DocViewWhereClause,
+  type DocViewWhereOp,
+  type EvaluatedDocView,
+  evaluateDocView,
+  type JsonSchemaFieldType,
+  parseDocDatabase,
+  parseDocViewBlock,
+  renderDocTemplate,
+  serializeDocDatabase,
+  validateDocDbRecord,
+} from './doc-database.js';
+export {
   type DocQuerySpec,
   type DocQueryView,
   type DocQueryWhereClause,

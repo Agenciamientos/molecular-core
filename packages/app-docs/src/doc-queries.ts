@@ -1,3 +1,4 @@
+import { type DocViewSpec, parseDocViewBlock } from './doc-database.js';
 import { type DocRecord, normalizeDocFolderPath } from './docs-app.js';
 
 export type DocQueryView = 'list' | 'table' | 'checklist';
@@ -26,7 +27,8 @@ export interface DocQuerySpec {
 
 export type MarkdownOrQuerySegment =
   | { type: 'markdown'; content: string }
-  | { type: 'query'; spec: DocQuerySpec };
+  | { type: 'query'; spec: DocQuerySpec }
+  | { type: 'view'; spec: DocViewSpec };
 
 /**
  * Parses the body of a declarative ```query fenced block into a safe DocQuerySpec.
@@ -129,8 +131,8 @@ export function splitMarkdownWithQueryBlocks(markdown: string): MarkdownOrQueryS
   const lines = markdown.split('\n');
   const segments: MarkdownOrQuerySegment[] = [];
   let mdBuffer: string[] = [];
-  let inQuery = false;
-  let queryBuffer: string[] = [];
+  let activeFence: 'query' | 'view' | null = null;
+  let fenceBuffer: string[] = [];
 
   const flushMarkdown = () => {
     if (mdBuffer.length > 0) {
@@ -144,31 +146,44 @@ export function splitMarkdownWithQueryBlocks(markdown: string): MarkdownOrQueryS
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (!inQuery && (trimmed === '```query' || trimmed === '```molecular-query')) {
+    if (!activeFence && (trimmed === '```query' || trimmed === '```molecular-query')) {
       flushMarkdown();
-      inQuery = true;
-      queryBuffer = [];
+      activeFence = 'query';
+      fenceBuffer = [];
       continue;
     }
-    if (inQuery && trimmed === '```') {
-      segments.push({
-        type: 'query',
-        spec: parseDocQueryBlock(queryBuffer.join('\n')),
-      });
-      inQuery = false;
-      queryBuffer = [];
+    if (!activeFence && (trimmed === '```view' || trimmed === '```molecular-view')) {
+      flushMarkdown();
+      activeFence = 'view';
+      fenceBuffer = [];
       continue;
     }
-    if (inQuery) {
-      queryBuffer.push(line);
+    if (activeFence && trimmed === '```') {
+      if (activeFence === 'query') {
+        segments.push({
+          type: 'query',
+          spec: parseDocQueryBlock(fenceBuffer.join('\n')),
+        });
+      } else {
+        segments.push({
+          type: 'view',
+          spec: parseDocViewBlock(fenceBuffer.join('\n')),
+        });
+      }
+      activeFence = null;
+      fenceBuffer = [];
+      continue;
+    }
+    if (activeFence) {
+      fenceBuffer.push(line);
     } else {
       mdBuffer.push(line);
     }
   }
 
-  if (inQuery) {
+  if (activeFence) {
     // Unclosed fence: treat as plain markdown safely
-    mdBuffer.push('```query', ...queryBuffer);
+    mdBuffer.push(`\`\`\`${activeFence}`, ...fenceBuffer);
   }
   flushMarkdown();
   return segments;
