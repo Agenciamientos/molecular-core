@@ -232,14 +232,22 @@ export class InboxApp {
     if (!raw) {
       return null;
     }
-    return InboxMessageRecordSchema.parse(raw);
+    const parsed = InboxMessageRecordSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
   }
 
   public async listMessages(options?: ListInboxOptions): Promise<InboxMessageRecord[]> {
     const items = await this.space.listAppJson<unknown>(this.appId, 'private');
-    let messages = items
-      .filter((item) => item.id !== INBOX_SETTINGS_RECORD_ID)
-      .map((item) => InboxMessageRecordSchema.parse(item.data));
+    let messages: InboxMessageRecord[] = [];
+    for (const item of items) {
+      if (item.id === INBOX_SETTINGS_RECORD_ID) {
+        continue;
+      }
+      const parsed = InboxMessageRecordSchema.safeParse(item.data);
+      if (parsed.success) {
+        messages.push(parsed.data);
+      }
+    }
 
     if (!options?.includeArchived) {
       messages = messages.filter((m) => !m.archived);
@@ -270,7 +278,15 @@ export class InboxApp {
         autoPurgeArchivedDays: null,
       };
     }
-    return InboxSettingsSchema.parse(raw);
+    const parsed = InboxSettingsSchema.safeParse(raw);
+    if (!parsed.success) {
+      return {
+        approvedSenders: [],
+        blockedSenders: [],
+        autoPurgeArchivedDays: null,
+      };
+    }
+    return parsed.data;
   }
 
   public async updateSettings(partial: Partial<InboxSettings>): Promise<InboxSettings> {

@@ -3,6 +3,7 @@ export {
   type AddMembersBatchOptions,
   type AuthorizeDeviceOptions,
   type BatchMemberEntry,
+  type CorruptAppEntryInfo,
   type CreateSpaceOptions,
   type EpochKeyRecipient,
   type InitialAppSpec,
@@ -31,6 +32,10 @@ export {
 } from './willow/schemes.js';
 export {
   createMemoryTransportPair,
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  isControlLogPath,
+  MAX_UINT64,
   WillowSpaceStore,
   type WillowSpaceStoreOptions,
+  wouldPruneControlLog,
 } from './willow/willow-space-store.js';

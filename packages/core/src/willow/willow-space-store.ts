@@ -11,11 +11,16 @@ import {
 } from '@jsr/earthstar__willow-utils';
 import {
   bytesToUtf8,
+  type ControlEvent,
+  ControlEventSchema,
   decodeEd25519DidKey,
   type Ed25519KeyPair,
   encodeEd25519DidKey,
   fromBase64Url,
+  isAuthorScopedPathViolation,
+  isWriteBlockedByLock,
   type ListOptions,
+  replayControlLog,
   sha256,
   type SpaceChangeEvent,
   type SpaceEntry,
@@ -36,6 +41,18 @@ import {
 
 const ARCHIVE_VERSION = 1;
 const ENTRY_METADATA_OVERHEAD_BYTES = 160;
+const CONTROL_LOG_PREFIX = '/_meta/control';
+
+export const MAX_UINT64 = 0xffff_ffff_ffff_ffffn;
+export const DEFAULT_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // 5 minutes
+
+export function isControlLogPath(path: string): boolean {
+  return path === CONTROL_LOG_PREFIX || path.startsWith(`${CONTROL_LOG_PREFIX}/`);
+}
+
+export function wouldPruneControlLog(prefix: string): boolean {
+  return prefix === '/' || prefix === '/_meta' || isControlLogPath(prefix);
+}
 
 interface SerializedWillowRecord {
   path: string;
@@ -57,6 +74,16 @@ export interface WillowSpaceStoreOptions {
   entryDriver?: EntryDriver<Uint8Array, Uint8Array, Uint8Array, Uint8Array>;
   payloadDriver?: PayloadDriver<Uint8Array>;
   isAuthorizedWriter?: (authorDid: string, entry: MolecularWillowEntry) => boolean | Promise<boolean>;
+  /**
+   * When true, `importArchive()` replays `/_meta/control/*` and verifies that every new/updated
+   * incoming record is authored by an active, non-revoked Space member (matching server relay
+   * authorization for direct P2P sync).
+   */
+  enforceControlLogAuthorization?: boolean;
+  /** Maximum future clock skew in milliseconds allowed for remote incoming entries (default 5 min). */
+  maxClockSkewMs?: number;
+  /** Optional clock provider for deterministic timestamp validation in tests. */
+  nowMs?: () => number;
 }
 
 type Subscriber = {
@@ -126,6 +153,9 @@ export class WillowSpaceStore implements SpaceStore {
     Uint8Array
   >;
   private defaultSigner?: Ed25519KeyPair;
+  private readonly enforceControlLogAuthorization: boolean;
+  private readonly maxClockSkewMs: number;
+  private readonly nowMs: () => number;
   private readonly subscribers = new Set<Subscriber>();
   private closed = false;
 
@@ -133,6 +163,9 @@ export class WillowSpaceStore implements SpaceStore {
     this.spaceDid = options.spaceDid;
     this.namespaceId = decodeEd25519DidKey(options.spaceDid);
     this.defaultSigner = options.defaultSigner;
+    this.enforceControlLogAuthorization = options.enforceControlLogAuthorization ?? false;
+    this.maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
     this.schemes = createMolecularWillowSchemes({
       isAuthorizedWriter: options.isAuthorizedWriter,
     });
@@ -188,6 +221,19 @@ export class WillowSpaceStore implements SpaceStore {
     }
   }
 
+  private computeNextTimestamp(requestedTs: bigint, existingMaxTs: bigint): bigint {
+    if (requestedTs < 0n || requestedTs > MAX_UINT64) {
+      throw new RangeError(`Willow timestamp ${requestedTs} is outside uint64 bounds.`);
+    }
+    if (requestedTs > existingMaxTs) {
+      return requestedTs;
+    }
+    if (existingMaxTs >= MAX_UINT64) {
+      throw new RangeError('Willow entry timestamp overflow: path is pinned at uint64 max.');
+    }
+    return existingMaxTs + 1n;
+  }
+
   public async put(
     path: string,
     bytes: Uint8Array,
@@ -201,9 +247,22 @@ export class WillowSpaceStore implements SpaceStore {
     const signer = this.resolveSigner(meta.authorDid);
     const willowPath = stringPathToWillowPath(path);
     const normalizedPath = willowPathToStringPath(willowPath);
+
+    if (isControlLogPath(normalizedPath)) {
+      const existingControl = await this.get(normalizedPath);
+      if (existingControl) {
+        const incomingHash = toBase64Url(await sha256(bytes));
+        if (incomingHash !== existingControl.hash) {
+          throw new Error(
+            `Cannot overwrite committed Control Log entry at "${normalizedPath}"; /_meta/control is append-only.`,
+          );
+        }
+      }
+    }
+
     const existingMaxTs = await this.maxTimestampAtPrefix(normalizedPath);
-    const requestedTs = BigInt(meta.timestamp ?? Date.now());
-    const nextTs = requestedTs > existingMaxTs ? requestedTs : existingMaxTs + 1n;
+    const requestedTs = BigInt(meta.timestamp ?? this.nowMs());
+    const nextTs = this.computeNextTimestamp(requestedTs, existingMaxTs);
 
     const result = await this.store.set(
       {
@@ -318,8 +377,13 @@ export class WillowSpaceStore implements SpaceStore {
     const signer = this.resolveSigner();
     const willowPath = stringPathToWillowPath(path);
     const normalizedPath = willowPathToStringPath(willowPath);
+    if (wouldPruneControlLog(normalizedPath)) {
+      throw new Error(
+        `Cannot delete Control Log path "${normalizedPath}"; /_meta/control is append-only.`,
+      );
+    }
     const existingMaxTs = await this.maxTimestampAtPrefix(normalizedPath);
-    const nextTs = BigInt(Date.now()) > existingMaxTs ? BigInt(Date.now()) : existingMaxTs + 1n;
+    const nextTs = this.computeNextTimestamp(BigInt(this.nowMs()), existingMaxTs);
 
     const result = await this.store.set(
       {
@@ -346,6 +410,11 @@ export class WillowSpaceStore implements SpaceStore {
     this.assertOpen();
     const signer = this.resolveSigner();
     const normalizedPrefix = normalizePrefix(prefix);
+    if (wouldPruneControlLog(normalizedPrefix)) {
+      throw new Error(
+        `Cannot prune "${normalizedPrefix}"; /_meta/control is append-only and cannot be pruned.`,
+      );
+    }
     const willowPrefix = stringPathToWillowPath(normalizedPrefix);
 
     let bytesBefore = 0;
@@ -357,8 +426,7 @@ export class WillowSpaceStore implements SpaceStore {
       }
     }
 
-    const nowTs = BigInt(Date.now());
-    const pruneTs = nowTs > maxTs ? nowTs : maxTs + 1n;
+    const pruneTs = this.computeNextTimestamp(BigInt(this.nowMs()), maxTs);
 
     const result = await this.store.set(
       {
@@ -440,8 +508,45 @@ export class WillowSpaceStore implements SpaceStore {
   public async importArchive(archiveBytes: Uint8Array, source: 'local' | 'remote' = 'local'): Promise<void> {
     this.assertOpen();
     const archive = JSON.parse(bytesToUtf8(archiveBytes)) as WillowArchivePayload;
-    if (archive.version !== ARCHIVE_VERSION || archive.spaceDid !== this.spaceDid) {
+    if (
+      archive.version !== ARCHIVE_VERSION ||
+      archive.spaceDid !== this.spaceDid ||
+      !Array.isArray(archive.records)
+    ) {
       throw new Error('Incompatible archive version or spaceDid mismatch.');
+    }
+
+    if (archive.records.length === 0) {
+      return;
+    }
+
+    const maxAllowedRemoteTs =
+      source === 'remote' && Number.isFinite(this.maxClockSkewMs)
+        ? BigInt(this.nowMs()) + BigInt(Math.max(0, Math.trunc(this.maxClockSkewMs)))
+        : null;
+
+    const existingControlEntries = await this.list({ prefix: CONTROL_LOG_PREFIX });
+    const existingControlByPath = new Map(existingControlEntries.map((e) => [e.path, e]));
+
+    const decodedRecords: Array<{
+      record: SerializedWillowRecord;
+      normalizedPath: string;
+      willowPath: Uint8Array[];
+      subspaceId: Uint8Array;
+      timestamp: bigint;
+      payloadBytes: Uint8Array;
+      payloadDigest: Uint8Array;
+      authToken: Uint8Array;
+    }> = [];
+
+    const mergedControlByPath = new Map<string, ControlEvent>();
+    if (this.enforceControlLogAuthorization) {
+      for (const entry of existingControlEntries) {
+        mergedControlByPath.set(
+          entry.path,
+          ControlEventSchema.parse(JSON.parse(bytesToUtf8(entry.bytes))),
+        );
+      }
     }
 
     for (const record of archive.records) {
@@ -449,8 +554,125 @@ export class WillowSpaceStore implements SpaceStore {
       const payloadDigest = await sha256(payloadBytes);
       const subspaceId = decodeEd25519DidKey(record.subspaceDid);
       const willowPath = stringPathToWillowPath(record.path);
+      const normalizedPath = willowPathToStringPath(willowPath);
       const timestamp = BigInt(record.timestamp);
       const authToken = fromBase64Url(record.authTokenBase64);
+
+      if (timestamp < 0n || timestamp > MAX_UINT64) {
+        throw new Error(
+          `Rejected archive entry at "${normalizedPath}": timestamp ${record.timestamp} is outside uint64 bounds.`,
+        );
+      }
+
+      if (maxAllowedRemoteTs !== null && timestamp > maxAllowedRemoteTs) {
+        throw new Error(
+          `Rejected archive entry at "${normalizedPath}": timestamp exceeds allowed future clock skew.`,
+        );
+      }
+
+      if (payloadBytes.byteLength === 0 && wouldPruneControlLog(normalizedPath)) {
+        throw new Error(
+          `Rejected archive entry at "${normalizedPath}": Control Log paths under /_meta/control are append-only and cannot be deleted or pruned.`,
+        );
+      }
+
+      if (isControlLogPath(normalizedPath) && payloadBytes.byteLength > 0) {
+        const existingControl = existingControlByPath.get(normalizedPath);
+        const incomingHash = toBase64Url(payloadDigest);
+        if (existingControl && existingControl.hash !== incomingHash) {
+          throw new Error(
+            `Rejected archive entry at "${normalizedPath}": cannot overwrite committed Control Log entry.`,
+          );
+        }
+        const parsedControl = ControlEventSchema.parse(JSON.parse(bytesToUtf8(payloadBytes)));
+        if (this.enforceControlLogAuthorization) {
+          mergedControlByPath.set(normalizedPath, parsedControl);
+        }
+      }
+
+      decodedRecords.push({
+        record,
+        normalizedPath,
+        willowPath,
+        subspaceId,
+        timestamp,
+        payloadBytes,
+        payloadDigest,
+        authToken,
+      });
+    }
+
+    if (this.enforceControlLogAuthorization) {
+      if (mergedControlByPath.size === 0) {
+        throw new Error(
+          `Rejected archive for ${this.spaceDid}: missing Space Control Log (space.genesis).`,
+        );
+      }
+
+      const sortedEvents = [...mergedControlByPath.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, ev]) => ev);
+      const resultingState = await replayControlLog(sortedEvents);
+      if (resultingState.spaceDid !== this.spaceDid) {
+        throw new Error('Control log spaceDid does not match target Space.');
+      }
+
+      const existingCommittedTsByAuthorPath = new Map<string, bigint>();
+      for await (const [entry] of this.store.query(fullAreaOfInterest(), 'path')) {
+        const entryPath = willowPathToStringPath(entry.path);
+        const authorDid = encodeEd25519DidKey(entry.subspaceId);
+        const key = `${entryPath}\0${authorDid}`;
+        const prev = existingCommittedTsByAuthorPath.get(key);
+        if (prev === undefined || entry.timestamp > prev) {
+          existingCommittedTsByAuthorPath.set(key, entry.timestamp);
+        }
+      }
+
+      for (const item of decodedRecords) {
+        const committedTs = existingCommittedTsByAuthorPath.get(
+          `${item.normalizedPath}\0${item.record.subspaceDid}`,
+        );
+        if (committedTs !== undefined && item.timestamp <= committedTs) {
+          continue;
+        }
+        if (
+          !resultingState.members.has(item.record.subspaceDid) ||
+          resultingState.revokedDids.has(item.record.subspaceDid)
+        ) {
+          throw new Error(
+            `UNAUTHORIZED_WRITER: Writer ${item.record.subspaceDid} is not an active authorized member of ${this.spaceDid}.`,
+          );
+        }
+        if (isWriteBlockedByLock(resultingState, item.record.subspaceDid, item.normalizedPath)) {
+          throw new Error(
+            `SPACE_LOCKED: Writes to "${item.normalizedPath}" are blocked (${resultingState.lock.mode}).`,
+          );
+        }
+        if (
+          isAuthorScopedPathViolation(
+            resultingState,
+            item.record.subspaceDid,
+            item.normalizedPath,
+          )
+        ) {
+          throw new Error(
+            `UNAUTHORIZED_WRITER: Writer ${item.record.subspaceDid} cannot modify author-scoped path "${item.normalizedPath}".`,
+          );
+        }
+      }
+    }
+
+    for (const item of decodedRecords) {
+      const {
+        record,
+        normalizedPath,
+        willowPath,
+        subspaceId,
+        timestamp,
+        payloadBytes,
+        payloadDigest,
+        authToken,
+      } = item;
 
       const entry: MolecularWillowEntry = {
         namespaceId: this.namespaceId,
@@ -463,7 +685,7 @@ export class WillowSpaceStore implements SpaceStore {
 
       const entryResult = await this.store.ingestEntry(entry, authToken);
       if (entryResult.kind === 'failure') {
-        throw new Error(`Rejected archive entry at "${record.path}": ${entryResult.message}`);
+        throw new Error(`Rejected archive entry at "${normalizedPath}": ${entryResult.message}`);
       }
       if (entryResult.kind === 'no_op') {
         continue;
@@ -475,15 +697,17 @@ export class WillowSpaceStore implements SpaceStore {
           singleChunkStream(payloadBytes),
         );
         if (payloadResult.kind === 'failure') {
-          throw new Error(`Rejected archive payload at "${record.path}": ${payloadResult.reason}`);
+          throw new Error(
+            `Rejected archive payload at "${normalizedPath}": ${payloadResult.reason}`,
+          );
         }
 
         this.emit({
           type: 'put',
-          path: record.path,
+          path: normalizedPath,
           source,
           entry: {
-            path: record.path,
+            path: normalizedPath,
             bytes: payloadBytes,
             authorDid: record.subspaceDid,
             timestamp: Number(timestamp),
@@ -491,9 +715,9 @@ export class WillowSpaceStore implements SpaceStore {
           },
         });
       } else if (entryResult.pruned.length > 0) {
-        this.emit({ type: 'prune', path: record.path, source });
+        this.emit({ type: 'prune', path: normalizedPath, source });
       } else {
-        this.emit({ type: 'delete', path: record.path, source });
+        this.emit({ type: 'delete', path: normalizedPath, source });
       }
     }
   }

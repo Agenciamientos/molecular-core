@@ -102,6 +102,15 @@ export interface ServerConfig {
   enableDevHelpers: boolean;
   /** Allow arbitrary binary encrypted-blob uploads (future paid/private app support). */
   allowEncryptedBlobUploads: boolean;
+  /**
+   * When `false` (default), `DiskPayloadDriver.get()` throws `PayloadIntegrityError` if an
+   * on-disk payload file fails SHA-256 verification so disk corruption is surfaced loudly.
+   *
+   * Set to `true` (`MOLECULAR_SELF_HEAL_CORRUPT_PAYLOADS=true`) to treat corrupt payloads as
+   * missing so clean peers can self-heal them on sync — note that enabling self-healing risks
+   * masking underlying disk corruption and making diagnosis more confusing.
+   */
+  selfHealCorruptPayloads: boolean;
   /** Optional contact email displayed as a "Report abuse" footer link on public storefronts. */
   abuseContactEmail?: string;
   /**
@@ -232,6 +241,7 @@ export function createServerConfig(overrides: Partial<ServerConfig> = {}): Serve
     allowDevHostHeader: overrides.allowDevHostHeader ?? false,
     enableDevHelpers: overrides.enableDevHelpers ?? false,
     allowEncryptedBlobUploads: overrides.allowEncryptedBlobUploads ?? false,
+    selfHealCorruptPayloads: overrides.selfHealCorruptPayloads ?? false,
     abuseContactEmail: overrides.abuseContactEmail?.trim() || undefined,
     vapid: overrides.vapid,
     s3: overrides.s3,
@@ -458,6 +468,7 @@ export function loadServerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): S
     allowDevHostHeader: env.MOLECULAR_ALLOW_DEV_HOST_HEADER === 'true' || enableDevHelpers,
     enableDevHelpers,
     allowEncryptedBlobUploads: env.MOLECULAR_ALLOW_ENCRYPTED_BLOB_UPLOADS === 'true',
+    selfHealCorruptPayloads: env.MOLECULAR_SELF_HEAL_CORRUPT_PAYLOADS === 'true',
     vapid,
     s3,
     mailer,

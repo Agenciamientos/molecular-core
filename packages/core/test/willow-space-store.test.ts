@@ -1,12 +1,19 @@
 import {
   bytesToUtf8,
   generateEd25519KeyPair,
+  generateX25519KeyPair,
   type SpaceChangeEvent,
+  toBase64Url,
   utf8ToBytes,
 } from '@molecular/protocol';
 import { describe, expect, it } from 'vitest';
 
-import { createMemoryTransportPair, WillowSpaceStore } from '../src/willow/willow-space-store.js';
+import { SpaceClient } from '../src/space/space-client.js';
+import {
+  createMemoryTransportPair,
+  MAX_UINT64,
+  WillowSpaceStore,
+} from '../src/willow/willow-space-store.js';
 
 describe('WillowSpaceStore (ADR-003)', () => {
   it('supports put, get, list, delete, and reactive subscriptions', async () => {
@@ -148,5 +155,140 @@ describe('WillowSpaceStore (ADR-003)', () => {
 
     await expect(store.sync(silentTransport, { timeoutMs: 40 })).rejects.toThrow(/timed out/);
     await store.close();
+  });
+
+  it('enforces append-only non-deletable /_meta/control/* locally and on importArchive (Stage 18a)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    // Local delete / prune targeting /_meta/control must be rejected
+    await expect(store.delete('/_meta/control/00000000')).rejects.toThrow(/append-only/);
+    await expect(store.prune('/')).rejects.toThrow(/append-only/);
+    await expect(store.prune('/_meta')).rejects.toThrow(/append-only/);
+    await expect(store.prune('/_meta/control')).rejects.toThrow(/append-only/);
+
+    // Overwriting an already-committed control event with different content must be rejected
+    await expect(
+      store.put('/_meta/control/00000000', utf8ToBytes('{"tampered":true}'), {
+        authorDid: steward.did,
+      }),
+    ).rejects.toThrow(/append-only/);
+
+    // Remote archive attempting a 0-byte tombstone on /_meta/control/00000000 must be rejected
+    const fakeDeleteArchive = {
+      version: 1,
+      spaceDid: spaceKey.did,
+      records: [
+        {
+          path: '/_meta/control/00000000',
+          subspaceDid: steward.did,
+          timestamp: String(Date.now() + 1_000),
+          payloadBase64: '',
+          authTokenBase64: toBase64Url(new Uint8Array(64)),
+        },
+      ],
+    };
+    await expect(
+      store.importArchive(utf8ToBytes(JSON.stringify(fakeDeleteArchive)), 'remote'),
+    ).rejects.toThrow(/append-only/);
+    await store.close();
+  });
+
+  it('rejects excessive future-skew remote timestamps and guards uint64 overflow (Stage 18a)', async () => {
+    const space = generateEd25519KeyPair();
+    const writer = generateEd25519KeyPair();
+    const fixedNow = 1_750_000_000_000;
+
+    const maliciousStore = new WillowSpaceStore({
+      spaceDid: space.did,
+      defaultSigner: writer,
+      nowMs: () => fixedNow,
+    });
+    // Write entry 1 hour in the future
+    await maliciousStore.put('/apps/feed/future-pin', utf8ToBytes('pinned'), {
+      authorDid: writer.did,
+      timestamp: fixedNow + 60 * 60 * 1000,
+    });
+    const futureArchive = await maliciousStore.exportArchive();
+
+    const victimStore = new WillowSpaceStore({
+      spaceDid: space.did,
+      nowMs: () => fixedNow,
+      maxClockSkewMs: 5 * 60 * 1000,
+    });
+    await expect(victimStore.importArchive(futureArchive, 'remote')).rejects.toThrow(
+      /future clock skew/,
+    );
+    expect(await victimStore.get('/apps/feed/future-pin')).toBeNull();
+
+    // Out-of-bounds uint64 timestamp in archive is also rejected
+    const overflowArchive = {
+      version: 1,
+      spaceDid: space.did,
+      records: [
+        {
+          path: '/apps/feed/overflow',
+          subspaceDid: writer.did,
+          timestamp: (MAX_UINT64 + 1n).toString(),
+          payloadBase64: toBase64Url(utf8ToBytes('x')),
+          authTokenBase64: toBase64Url(new Uint8Array(64)),
+        },
+      ],
+    };
+    await expect(
+      victimStore.importArchive(utf8ToBytes(JSON.stringify(overflowArchive)), 'remote'),
+    ).rejects.toThrow(/uint64 bounds/);
+  });
+
+  it('enforces Control Log membership on P2P importArchive when enforceControlLogAuthorization is true (Stage 18a)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+    const outsider = generateEd25519KeyPair();
+
+    const stewardStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    const client = await SpaceClient.createSpace({
+      store: stewardStore,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+    await client.putAppJson('feed', 'post-1', { text: 'legit' }, 'public-read');
+
+    // Fresh peer with enforceControlLogAuthorization=true accepts valid bootstrap archive
+    const peerStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      enforceControlLogAuthorization: true,
+    });
+    await peerStore.importArchive(await stewardStore.exportArchive(), 'remote');
+    expect(await peerStore.get('/apps/feed/post-1')).not.toBeNull();
+
+    // Outsider signs a valid Willow entry with their own keypair and tries to sync directly
+    const rogueStore = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: outsider });
+    await rogueStore.put('/apps/feed/post-1', utf8ToBytes('{"text":"defaced"}'), {
+      authorDid: outsider.did,
+      timestamp: Date.now() + 10_000,
+    });
+
+    await expect(
+      peerStore.importArchive(await rogueStore.exportArchive(), 'remote'),
+    ).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+
+    // Original entry remains intact
+    const intact = await peerStore.get('/apps/feed/post-1');
+    expect(bytesToUtf8(intact!.bytes)).toBe('{"text":"legit"}');
   });
 });

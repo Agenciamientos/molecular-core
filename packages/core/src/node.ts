@@ -13,6 +13,8 @@ import { WillowSpaceStore } from './willow/willow-space-store.js';
 
 export {
   DiskPayloadDriver,
+  type DiskPayloadDriverOptions,
+  PayloadIntegrityError,
   sweepUnreferencedPayloadsFromArchive,
 } from './willow/disk-payload-driver.js';
 export {
@@ -28,6 +30,21 @@ export interface CreateNodeWillowSpaceStoreOptions {
   payloadsRootDir: string;
   defaultSigner?: Ed25519KeyPair;
   isAuthorizedWriter?: (authorDid: string, entry: MolecularWillowEntry) => boolean | Promise<boolean>;
+  /**
+   * Enforce Space Control Log membership on incoming archive imports (default `true`).
+   * Ensures direct P2P sync rejects revoked or unauthorized writers just like `/ws/sync`.
+   */
+  enforceControlLogAuthorization?: boolean;
+  /** Maximum future clock skew in milliseconds allowed for remote incoming entries (default 5 min). */
+  maxClockSkewMs?: number;
+  /** Optional clock provider for deterministic tests. */
+  nowMs?: () => number;
+  /**
+   * When `false` (default), `DiskPayloadDriver.get()` throws `PayloadIntegrityError` on
+   * SHA-256 mismatch so disk corruption is surfaced loudly. Set to `true` to treat corrupt
+   * payloads as missing for peer self-healing (risking masking disk corruption).
+   */
+  selfHealCorruptPayloads?: boolean;
 }
 
 export interface NodeWillowSpaceStoreHandle {
@@ -53,6 +70,7 @@ export function createNodeWillowSpaceStore(
     options.payloadsRootDir,
     options.spaceDid,
     schemes.payload,
+    { selfHealCorruptPayloads: options.selfHealCorruptPayloads },
   );
   const entryDriver = new EntryDriverKvStore({
     kvDriver,
@@ -70,6 +88,9 @@ export function createNodeWillowSpaceStore(
     entryDriver,
     payloadDriver,
     isAuthorizedWriter: options.isAuthorizedWriter,
+    enforceControlLogAuthorization: options.enforceControlLogAuthorization ?? true,
+    maxClockSkewMs: options.maxClockSkewMs,
+    nowMs: options.nowMs,
   });
 
   return { store, kvDriver, payloadDriver };

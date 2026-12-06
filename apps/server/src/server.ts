@@ -85,6 +85,7 @@ export async function createMolecularServer(
     willowDbPath: config.willowDbPath,
     dataDir: config.dataDir,
     controlDb,
+    selfHealCorruptPayloads: config.selfHealCorruptPayloads,
   });
 
   const mailer =

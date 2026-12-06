@@ -10,6 +10,7 @@ import {
 } from '../src/spaces/capabilities.js';
 import {
   hashControlEvent,
+  isWriteBlockedByLock,
   replayControlLog,
   signControlEvent,
 } from '../src/spaces/control-log.js';
@@ -286,6 +287,124 @@ describe('Spec 02 — Spaces, Roles & Capabilities', () => {
       false,
     );
     expect(isPathCoveredByCapabilities('/apps/group-feed/msg-1', siteEditorCaps, 'app/write')).toBe(
+      false,
+    );
+  });
+
+  it('enforces asymmetric 1-of-N emergency freeze and M-of-N unfreeze via space.lock (Stage 18c)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const stewardA = generateEd25519KeyPair();
+    const stewardB = generateEd25519KeyPair();
+    const member = generateEd25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    const ev0 = signControlEvent(
+      {
+        type: 'molecular/control/space.genesis/v1',
+        spaceDid: spaceKey.did,
+        seq: 0,
+        prev: [],
+        timestamp: '2026-12-04T10:00:00.000Z',
+        payload: {
+          stewards: [stewardA.did, stewardB.did],
+          dropboxPubKey: toBase64Url(dropbox.publicKey),
+          quorumThreshold: 2,
+        },
+      },
+      [spaceKey],
+    );
+    const ev0Hash = await hashControlEvent(ev0);
+
+    const ev1 = signControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        spaceDid: spaceKey.did,
+        seq: 1,
+        prev: [ev0Hash],
+        timestamp: '2026-12-04T10:01:00.000Z',
+        payload: { targetDid: member.did, role: 'member', kind: 'persona' },
+      },
+      [stewardA, stewardB],
+    );
+    const ev1Hash = await hashControlEvent(ev1);
+
+    // 1-of-2 Steward can immediately freeze the Space in an emergency
+    const ev2Lock = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 2,
+        prev: [ev1Hash],
+        timestamp: '2026-12-04T10:02:00.000Z',
+        payload: {
+          mode: 'steward-only',
+          lockedApps: ['storefront', 'docs'],
+          reason: 'Suspected compromised contributor',
+        },
+      },
+      [stewardA],
+    );
+    const ev2Hash = await hashControlEvent(ev2Lock);
+
+    const lockedState = await replayControlLog([ev0, ev1, ev2Lock]);
+    expect(lockedState.lock.mode).toBe('steward-only');
+    expect(lockedState.lock.lockedApps).toEqual(['storefront', 'docs']);
+    expect(lockedState.lock.lockedBy).toBe(stewardA.did);
+
+    // Member blocked on locked apps, allowed on unlocked apps; Steward still allowed in steward-only mode
+    expect(isWriteBlockedByLock(lockedState, member.did, '/apps/storefront/site.json')).toBe(true);
+    expect(isWriteBlockedByLock(lockedState, member.did, '/apps/docs/page-1')).toBe(true);
+    expect(isWriteBlockedByLock(lockedState, member.did, '/apps/group-feed/msg-1')).toBe(false);
+    expect(isWriteBlockedByLock(lockedState, stewardA.did, '/apps/storefront/site.json')).toBe(false);
+    expect(isWriteBlockedByLock(lockedState, member.did, '/_meta/control/00000003')).toBe(false);
+
+    // Non-steward cannot lock
+    const ev2RogueLock = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 2,
+        prev: [ev1Hash],
+        timestamp: '2026-12-04T10:02:00.000Z',
+        payload: { mode: 'frozen' },
+      },
+      [member],
+    );
+    await expect(replayControlLog([ev0, ev1, ev2RogueLock])).rejects.toThrow(
+      /Insufficient valid steward signatures/,
+    );
+
+    // Unlocking with only 1-of-2 Stewards fails (requires M-of-N quorumThreshold = 2)
+    const ev3SingleUnlock = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 3,
+        prev: [ev2Hash],
+        timestamp: '2026-12-04T10:03:00.000Z',
+        payload: { mode: 'unlocked' },
+      },
+      [stewardA],
+    );
+    await expect(replayControlLog([ev0, ev1, ev2Lock, ev3SingleUnlock])).rejects.toThrow(
+      /Insufficient valid steward signatures/,
+    );
+
+    // Unlocking with 2-of-2 Stewards succeeds
+    const ev3QuorumUnlock = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 3,
+        prev: [ev2Hash],
+        timestamp: '2026-12-04T10:03:00.000Z',
+        payload: { mode: 'unlocked' },
+      },
+      [stewardA, stewardB],
+    );
+    const unlockedState = await replayControlLog([ev0, ev1, ev2Lock, ev3QuorumUnlock]);
+    expect(unlockedState.lock.mode).toBe('unlocked');
+    expect(isWriteBlockedByLock(unlockedState, member.did, '/apps/storefront/site.json')).toBe(
       false,
     );
   });

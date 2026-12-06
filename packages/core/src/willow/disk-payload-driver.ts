@@ -20,6 +20,46 @@ function digestToHex(digest: Uint8Array): string {
   return Buffer.from(digest).toString('hex');
 }
 
+function digestsEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export class PayloadIntegrityError extends Error {
+  public readonly expectedHex: string;
+  public readonly actualHex: string;
+  public readonly filePath: string;
+
+  constructor(filePath: string, expectedHex: string, actualHex: string) {
+    super(
+      `Payload integrity check failed for "${filePath}": expected SHA-256 ${expectedHex}, got ${actualHex}.`,
+    );
+    this.name = 'PayloadIntegrityError';
+    this.filePath = filePath;
+    this.expectedHex = expectedHex;
+    this.actualHex = actualHex;
+  }
+}
+
+export interface DiskPayloadDriverOptions {
+  /**
+   * When `false` (default), `get()` verifies the on-disk file's SHA-256 digest against the
+   * requested `payloadHash` and throws a `PayloadIntegrityError` on mismatch so disk corruption
+   * is surfaced immediately.
+   *
+   * Set to `true` to treat corrupt on-disk payloads as missing (`undefined`) so a clean peer can
+   * re-sync and self-heal them — note that enabling self-healing can mask underlying disk
+   * corruption and make diagnosis more confusing.
+   */
+  selfHealCorruptPayloads?: boolean;
+}
+
 function spaceDirName(spaceDid: string): string {
   return crypto.createHash('sha256').update(spaceDid).digest('hex').slice(0, 32);
 }
@@ -32,11 +72,18 @@ function spaceDirName(spaceDid: string): string {
 export class DiskPayloadDriver implements PayloadDriver<Uint8Array> {
   public readonly directory: string;
   private readonly payloadScheme: PayloadScheme<Uint8Array>;
+  private readonly selfHealCorruptPayloads: boolean;
   private readonly partials = new Map<string, Uint8Array>();
 
-  constructor(payloadsRootDir: string, spaceDid: string, payloadScheme: PayloadScheme<Uint8Array>) {
+  constructor(
+    payloadsRootDir: string,
+    spaceDid: string,
+    payloadScheme: PayloadScheme<Uint8Array>,
+    options: DiskPayloadDriverOptions = {},
+  ) {
     this.directory = path.join(payloadsRootDir, spaceDirName(spaceDid));
     this.payloadScheme = payloadScheme;
+    this.selfHealCorruptPayloads = options.selfHealCorruptPayloads ?? false;
   }
 
   private filePathForDigest(digest: Uint8Array): string {
@@ -72,10 +119,23 @@ export class DiskPayloadDriver implements PayloadDriver<Uint8Array> {
   }
 
   public async get(payloadHash: Uint8Array): Promise<Payload | undefined> {
-    const filePath = this.filePathForDigest(payloadHash);
+    const expectedDigest = this.payloadScheme.encode(payloadHash);
+    const filePath = this.filePathForDigest(expectedDigest);
     try {
       const buf = await fs.readFile(filePath);
-      return this.makePayloadHandle(Uint8Array.from(buf));
+      const bytes = Uint8Array.from(buf);
+      const actualDigest = await this.payloadScheme.fromBytes(bytes);
+      if (!digestsEqual(actualDigest, expectedDigest)) {
+        if (this.selfHealCorruptPayloads) {
+          return undefined;
+        }
+        throw new PayloadIntegrityError(
+          filePath,
+          digestToHex(expectedDigest),
+          digestToHex(actualDigest),
+        );
+      }
+      return this.makePayloadHandle(bytes);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return undefined;

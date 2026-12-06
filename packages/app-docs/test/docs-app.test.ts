@@ -96,4 +96,50 @@ describe('DocsApp (Willow encrypted docs + WikiLinks + Backlinks)', () => {
     const stateA = mergeYjsStates(base, encodeInitialYjsBody(''));
     expect(stateA.body).toBe('Line 1\nLine 2\n');
   });
+
+  it('recovers cleanly from corrupt yjsStateBase64 by falling back to plain-text body (Stage 18a)', async () => {
+    const { store, client: space } = await createTestSpaceClient();
+    const docsApp = new DocsApp({ space });
+    const created = await docsApp.createDoc({ title: 'Resilient Doc', body: 'Original text' });
+
+    // Overwrite yjsStateBase64 with invalid binary Yjs bytes
+    await space.putAppJson(
+      'docs',
+      created.id,
+      { ...created, yjsStateBase64: '!!!corrupt-yjs-blob!!!' },
+      'private',
+    );
+
+    const recovered = await docsApp.updateDoc(created.id, { body: 'Recovered text' });
+    expect(recovered.body).toBe('Recovered text');
+    // Subsequent merge should now succeed cleanly
+    const merged = mergeYjsStates(recovered.yjsStateBase64, undefined);
+    expect(merged.body).toBe('Recovered text');
+    await store.close();
+  });
+
+  it('supports authorScoped (/by/<authorDid>/) writes while reading legacy flat docs seamlessly (Stage 18b)', async () => {
+    const { store, client: space } = await createTestSpaceClient();
+    const flatApp = new DocsApp({ space });
+    const scopedApp = new DocsApp({ space, authorScoped: true });
+
+    const legacyDoc = await flatApp.createDoc({ title: 'Legacy Flat', body: 'flat' });
+    const scopedDoc = await scopedApp.createDoc({ title: 'Scoped Page', body: 'scoped' });
+
+    // Stored under /apps/docs/by/<authorDid>/<id>
+    expect(
+      await store.get(`/apps/docs/by/${space.actor.did}/${scopedDoc.id}`),
+    ).not.toBeNull();
+
+    // Both apps list, get, update, and delete both legacy and author-scoped docs transparently
+    const listed = await scopedApp.listDocs();
+    expect(listed.map((d) => d.id).sort()).toEqual([legacyDoc.id, scopedDoc.id].sort());
+
+    const updatedScoped = await flatApp.updateDoc(scopedDoc.id, { body: 'scoped v2' });
+    expect(updatedScoped.body).toBe('scoped v2');
+
+    await flatApp.deleteDoc(scopedDoc.id);
+    expect(await scopedApp.getDoc(scopedDoc.id)).toBeNull();
+    await store.close();
+  });
 });

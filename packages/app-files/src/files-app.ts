@@ -112,6 +112,12 @@ export type FileRecord = z.infer<typeof FileRecordSchema>;
 export interface FilesAppOptions {
   space: SpaceClient;
   appId?: string;
+  /**
+   * When true, new file metadata records are written under `/apps/<appId>/by/<authorDid>/<fileId>`
+   * so `ownOnlyApps` UCANs and Control Log author isolation prevent non-steward members
+   * from overwriting or deleting other members' files (ADR-014 Stage 18b).
+   */
+  authorScoped?: boolean;
 }
 
 export interface ListFilesOptions {
@@ -135,10 +141,40 @@ function createSortableFileId(timestampMs: number): string {
 export class FilesApp {
   private readonly space: SpaceClient;
   private readonly appId: string;
+  private readonly authorScoped: boolean;
 
   constructor(options: FilesAppOptions) {
     this.space = options.space;
     this.appId = options.appId ?? DEFAULT_FILES_APP_ID;
+    this.authorScoped = options.authorScoped ?? false;
+  }
+
+  private storageKeyForNewRecord(id: string): string {
+    return this.authorScoped ? `by/${this.space.actor.did}/${id}` : id;
+  }
+
+  private async resolveFileEntry(
+    id: string,
+  ): Promise<{ storageKey: string; record: FileRecord } | null> {
+    const ownKey = `by/${this.space.actor.did}/${id}`;
+    const candidateKeys = this.authorScoped ? [ownKey, id] : [id, ownKey];
+    for (const key of candidateKeys) {
+      const raw = await this.space.getAppJson<unknown>(this.appId, key, 'private');
+      if (raw) {
+        const parsed = FileRecordSchema.safeParse(raw);
+        if (parsed.success) {
+          return { storageKey: key, record: parsed.data };
+        }
+      }
+    }
+    const items = await this.space.listAppJson<unknown>(this.appId, 'private');
+    for (const item of items) {
+      const parsed = FileRecordSchema.safeParse(item.data);
+      if (parsed.success && parsed.data.id === id) {
+        return { storageKey: item.id, record: parsed.data };
+      }
+    }
+    return null;
   }
 
   public async publishFile(
@@ -182,7 +218,12 @@ export class FilesApp {
       createdAt: new Date(now).toISOString(),
     });
 
-    await this.space.putAppJson(this.appId, record.id, record, 'private');
+    await this.space.putAppJson(
+      this.appId,
+      this.storageKeyForNewRecord(record.id),
+      record,
+      'private',
+    );
 
     return record;
   }
@@ -212,12 +253,8 @@ export class FilesApp {
   }
 
   public async getFile(id: string): Promise<FileRecord | null> {
-    const raw = await this.space.getAppJson<unknown>(this.appId, id, 'private');
-    if (!raw) {
-      return null;
-    }
-    const parsed = FileRecordSchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
+    const resolved = await this.resolveFileEntry(id);
+    return resolved ? resolved.record : null;
   }
 
   public async listFiles(options: ListFilesOptions = {}): Promise<FileRecord[]> {
@@ -245,7 +282,11 @@ export class FilesApp {
   }
 
   public async deleteFile(id: string): Promise<void> {
-    await this.space.deleteAppRecord(this.appId, id);
+    const resolved = await this.resolveFileEntry(id);
+    await this.space.deleteAppRecord(
+      this.appId,
+      resolved ? resolved.storageKey : this.storageKeyForNewRecord(id),
+    );
   }
 
   public subscribe(listener: (event: SpaceChangeEvent) => void): () => void {

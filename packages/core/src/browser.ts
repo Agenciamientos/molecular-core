@@ -16,6 +16,15 @@ export interface CreateBrowserWillowSpaceStoreOptions {
   defaultSigner?: Ed25519KeyPair;
   dbPrefix?: string;
   isAuthorizedWriter?: (authorDid: string, entry: MolecularWillowEntry) => boolean | Promise<boolean>;
+  /**
+   * Enforce Space Control Log membership on incoming archive imports (default `true`).
+   * Ensures direct P2P sync rejects revoked or unauthorized writers just like `/ws/sync`.
+   */
+  enforceControlLogAuthorization?: boolean;
+  /** Maximum future clock skew in milliseconds allowed for remote incoming entries (default 5 min). */
+  maxClockSkewMs?: number;
+  /** Optional clock provider for deterministic tests. */
+  nowMs?: () => number;
 }
 
 function safeIdbName(prefix: string, spaceDid: string, suffix: string): string {
@@ -58,6 +67,9 @@ export function createBrowserWillowSpaceStore(
     entryDriver,
     payloadDriver,
     isAuthorizedWriter: options.isAuthorizedWriter,
+    enforceControlLogAuthorization: options.enforceControlLogAuthorization ?? true,
+    maxClockSkewMs: options.maxClockSkewMs,
+    nowMs: options.nowMs,
   });
 }
 

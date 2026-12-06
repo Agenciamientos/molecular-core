@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { generateEd25519KeyPair, utf8ToBytes, bytesToUtf8 } from '@molecular/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { createNodeWillowSpaceStore } from '../src/node.js';
+import { createNodeWillowSpaceStore, PayloadIntegrityError } from '../src/node.js';
 
 const tempDirs: string[] = [];
 
@@ -59,5 +59,54 @@ describe('@molecular/core/node createNodeWillowSpaceStore', () => {
     expect(bytesToUtf8(entry!.bytes)).toBe('persistent-node-value');
     await handle2.store.close();
     db2.close();
+  });
+
+  it('throws PayloadIntegrityError on disk tampering by default and allows optional self-healing (Stage 18a)', async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, 'willow.db');
+    const payloadsDir = path.join(dir, 'payloads');
+    const spaceKey = generateEd25519KeyPair();
+    const writer = generateEd25519KeyPair();
+
+    const db = new DatabaseSync(dbPath);
+    const strictHandle = createNodeWillowSpaceStore({
+      spaceDid: spaceKey.did,
+      db,
+      payloadsRootDir: payloadsDir,
+      defaultSigner: writer,
+    });
+    await strictHandle.store.put('/apps/storefront/site.json', utf8ToBytes('{"name":"Legit"}'), {
+      authorDid: writer.did,
+    });
+
+    // Tamper directly with the on-disk payload file
+    const files = await fs.readdir(strictHandle.payloadDriver.directory);
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const fullPath = path.join(strictHandle.payloadDriver.directory, file);
+      const raw = await fs.readFile(fullPath);
+      if (raw.toString('utf8').includes('Legit')) {
+        await fs.writeFile(fullPath, Buffer.from('{"name":"Tampered"}'));
+      }
+    }
+
+    // Default mode (selfHealCorruptPayloads = false) throws loudly
+    await expect(strictHandle.store.get('/apps/storefront/site.json')).rejects.toThrow(
+      PayloadIntegrityError,
+    );
+    await strictHandle.store.close();
+
+    // Opt-in self-healing mode treats corrupt payload as missing (undefined -> empty bytes -> null)
+    const selfHealHandle = createNodeWillowSpaceStore({
+      spaceDid: spaceKey.did,
+      db,
+      payloadsRootDir: payloadsDir,
+      defaultSigner: writer,
+      selfHealCorruptPayloads: true,
+    });
+    const entry = await selfHealHandle.store.get('/apps/storefront/site.json');
+    expect(entry?.bytes.byteLength ?? 0).toBe(0);
+    await selfHealHandle.store.close();
+    db.close();
   });
 });

@@ -134,7 +134,8 @@ export class AppointmentsApp {
     if (!raw) {
       return null;
     }
-    return SiteDocumentSchema.parse(raw);
+    const parsed = SiteDocumentSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
   }
 
   public async saveStorefront(site: SiteDocument): Promise<SiteDocument> {
@@ -192,16 +193,26 @@ export class AppointmentsApp {
 
   public async listAppointments(): Promise<AppointmentRecord[]> {
     const items = await this.space.listAppJson<unknown>('appointments', 'private');
-    return items
-      .map((item) => AppointmentRecordSchema.parse(item.data))
-      .sort((a, b) => a.start.localeCompare(b.start));
+    const records: AppointmentRecord[] = [];
+    for (const item of items) {
+      const parsed = AppointmentRecordSchema.safeParse(item.data);
+      if (parsed.success) {
+        records.push(parsed.data);
+      }
+    }
+    return records.sort((a, b) => a.start.localeCompare(b.start));
   }
 
   public async listMessages(): Promise<ContactMessageRecord[]> {
     const items = await this.space.listAppJson<unknown>('contact', 'private');
-    return items
-      .map((item) => ContactMessageRecordSchema.parse(item.data))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const records: ContactMessageRecord[] = [];
+    for (const item of items) {
+      const parsed = ContactMessageRecordSchema.safeParse(item.data);
+      if (parsed.success) {
+        records.push(parsed.data);
+      }
+    }
+    return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   public async markMessageRead(messageId: string): Promise<ContactMessageRecord> {

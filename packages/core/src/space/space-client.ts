@@ -11,6 +11,8 @@ import {
   type EncryptedAppRecord,
   EncryptedAppRecordSchema,
   generateEpochKey,
+  isAuthorScopedPathViolation,
+  isWriteBlockedByLock,
   type MaterializedSpaceState,
   openDropBoxEnvelope,
   replayControlLog,
@@ -46,6 +48,12 @@ export class EpochKeyUnavailableError extends Error {
   }
 }
 
+export interface CorruptAppEntryInfo {
+  appId: string;
+  recordId: string;
+  error: unknown;
+}
+
 export interface SpaceClientOptions {
   store: SpaceStore;
   /** Active local actor (Persona or Device) signing entries and reading wrapped epoch keys. */
@@ -55,6 +63,11 @@ export interface SpaceClientOptions {
   dropboxKeyPair?: X25519KeyPair;
   /** Optional pre-unlocked historical epoch keys (e.g., handed off when authorizing a device). */
   preloadedEpochKeys?: Record<number, Uint8Array>;
+  /**
+   * Optional diagnostic callback invoked when `listAppJson()` skips a corrupt, malformed,
+   * or undecryptable entry (isolating poison-pill records instead of crashing the entire list).
+   */
+  onCorruptEntry?: (info: CorruptAppEntryInfo) => void;
 }
 
 export interface EpochKeyRecipient {
@@ -149,6 +162,7 @@ export class SpaceClient {
 
   private readonly actorX25519?: X25519KeyPair;
   private readonly dropboxKeyPair?: X25519KeyPair;
+  private readonly onCorruptEntry?: (info: CorruptAppEntryInfo) => void;
   private readonly epochKeyCache = new Map<number, Uint8Array>();
 
   constructor(options: SpaceClientOptions) {
@@ -156,6 +170,7 @@ export class SpaceClient {
     this.actor = options.actor;
     this.actorX25519 = options.actorX25519;
     this.dropboxKeyPair = options.dropboxKeyPair;
+    this.onCorruptEntry = options.onCorruptEntry;
     if (options.preloadedEpochKeys) {
       for (const [epochKeyId, rawKey] of Object.entries(options.preloadedEpochKeys)) {
         const parsedId = Number(epochKeyId);
@@ -585,11 +600,69 @@ export class SpaceClient {
     });
   }
 
-  private async assertActiveWriter(): Promise<MaterializedSpaceState> {
+  /**
+   * Freezes or locks data-plane writes for the Space or specific apps (ADR-014 Stage 18c).
+   * Requires only 1-of-N active Steward signatures for immediate emergency response.
+   */
+  public async lockSpace(options: {
+    mode: 'steward-only' | 'frozen';
+    lockedApps?: string[];
+    reason?: string;
+    signers?: Ed25519KeyPair[];
+    nowIso?: string;
+  }): Promise<MaterializedSpaceState> {
+    return this.appendControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        payload: {
+          mode: options.mode,
+          ...(options.lockedApps && options.lockedApps.length > 0
+            ? { lockedApps: options.lockedApps }
+            : {}),
+          ...(options.reason ? { reason: options.reason } : {}),
+        },
+        timestamp: options.nowIso,
+      },
+      options.signers ?? [this.actor],
+    );
+  }
+
+  /**
+   * Unlocks a frozen/locked Space. Requires M-of-N Steward quorum (`quorumThreshold`).
+   */
+  public async unlockSpace(options?: {
+    reason?: string;
+    signers?: Ed25519KeyPair[];
+    nowIso?: string;
+  }): Promise<MaterializedSpaceState> {
+    return this.appendControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        payload: {
+          mode: 'unlocked',
+          ...(options?.reason ? { reason: options.reason } : {}),
+        },
+        timestamp: options?.nowIso,
+      },
+      options?.signers ?? [this.actor],
+    );
+  }
+
+  private async assertActiveWriter(entryPath?: string): Promise<MaterializedSpaceState> {
     const state = await this.loadState();
     if (state.revokedDids.has(this.actor.did) || !state.members.has(this.actor.did)) {
       throw new Error(
         `UNAUTHORIZED_WRITER: Local actor ${this.actor.did} is not an active authorized member of ${this.spaceDid}.`,
+      );
+    }
+    if (entryPath && isWriteBlockedByLock(state, this.actor.did, entryPath)) {
+      throw new Error(
+        `SPACE_LOCKED: Writes to "${entryPath}" are currently blocked (${state.lock.mode}).`,
+      );
+    }
+    if (entryPath && isAuthorScopedPathViolation(state, this.actor.did, entryPath)) {
+      throw new Error(
+        `UNAUTHORIZED_WRITER: Actor ${this.actor.did} cannot modify author-scoped path "${entryPath}".`,
       );
     }
     return state;
@@ -601,8 +674,8 @@ export class SpaceClient {
     data: unknown,
     mode: 'public-read' | 'private',
   ): Promise<void> {
-    const state = await this.assertActiveWriter();
     const path = appRecordPath(appId, recordId);
+    const state = await this.assertActiveWriter(path);
     const jsonBytes = utf8ToBytes(JSON.stringify(data));
 
     if (mode === 'public-read') {
@@ -676,19 +749,23 @@ export class SpaceClient {
           // Skip entries encrypted under epochs unavailable to this actor (e.g. pre-join or post-revocation).
           continue;
         }
-        throw err;
+        // Isolate poison-pill / corrupt JSON or ciphertext entries so one bad record never bricks the app.
+        this.onCorruptEntry?.({ appId, recordId: id, error: err });
       }
     }
     return results;
   }
 
   public async deleteAppRecord(appId: string, recordId: string): Promise<void> {
-    await this.assertActiveWriter();
-    await this.store.delete(appRecordPath(appId, recordId));
+    const path = appRecordPath(appId, recordId);
+    await this.assertActiveWriter(path);
+    await this.store.delete(path);
   }
 
   public async pruneApp(appId: string): Promise<{ reclaimedBytes: number }> {
-    return this.store.prune(`/apps/${appId}`);
+    const prefix = `/apps/${appId}`;
+    await this.assertActiveWriter(prefix);
+    return this.store.prune(prefix);
   }
 
   /**

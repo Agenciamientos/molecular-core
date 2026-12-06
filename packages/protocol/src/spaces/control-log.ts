@@ -69,6 +69,17 @@ export const PolicyUpdatePayloadSchema = z.object({
   quorumThreshold: z.number().int().min(1),
 });
 
+export const SpaceLockModeSchema = z.enum(['unlocked', 'steward-only', 'frozen']);
+export type SpaceLockMode = z.infer<typeof SpaceLockModeSchema>;
+
+export const SpaceLockPayloadSchema = z.object({
+  mode: SpaceLockModeSchema,
+  /** Optional list of specific appIds to lock; omitted or empty applies Space-wide. */
+  lockedApps: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
+  reason: z.string().trim().max(200).optional(),
+});
+export type SpaceLockPayload = z.infer<typeof SpaceLockPayloadSchema>;
+
 export const ControlEventSchema = z.discriminatedUnion('type', [
   BaseControlEventSchema.extend({
     type: z.literal('molecular/control/space.genesis/v1'),
@@ -98,6 +109,10 @@ export const ControlEventSchema = z.discriminatedUnion('type', [
     type: z.literal('molecular/control/policy.update/v1'),
     payload: PolicyUpdatePayloadSchema,
   }),
+  BaseControlEventSchema.extend({
+    type: z.literal('molecular/control/space.lock/v1'),
+    payload: SpaceLockPayloadSchema,
+  }),
 ]);
 
 export type ControlEvent = z.infer<typeof ControlEventSchema>;
@@ -119,6 +134,14 @@ export interface InstalledAppRecord {
   allowedRoles: SpaceRole[];
 }
 
+export interface SpaceLockState {
+  mode: SpaceLockMode;
+  lockedApps: string[];
+  lockedBy?: string;
+  lockedAt?: string;
+  reason?: string;
+}
+
 export interface MaterializedSpaceState {
   spaceDid: string;
   dropboxPubKey: string;
@@ -126,6 +149,7 @@ export interface MaterializedSpaceState {
   members: Map<string, SpaceMemberRecord>;
   revokedDids: Set<string>;
   apps: Map<string, InstalledAppRecord>;
+  lock: SpaceLockState;
   currentEpochId: number;
   lastSeq: number;
   lastHash: string;
@@ -228,6 +252,10 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
     members,
     revokedDids: new Set<string>(),
     apps: new Map<string, InstalledAppRecord>(),
+    lock: {
+      mode: 'unlocked',
+      lockedApps: [],
+    },
     currentEpochId: 0,
     lastSeq: 0,
     lastHash: await hashControlEvent(genesis),
@@ -256,9 +284,16 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
       }
     }
 
-    if (!verifySignatures(event, activeStewards, state.quorumThreshold)) {
+    // Asymmetric emergency lock threshold (ADR-014):
+    // Any 1 active Steward can freeze/lock immediately; unlocking requires M-of-N quorumThreshold.
+    const requiredSignatures =
+      event.type === 'molecular/control/space.lock/v1' && event.payload.mode !== 'unlocked'
+        ? 1
+        : state.quorumThreshold;
+
+    if (!verifySignatures(event, activeStewards, requiredSignatures)) {
       throw new Error(
-        `Insufficient valid steward signatures at seq=${event.seq} (required quorum: ${state.quorumThreshold}).`,
+        `Insufficient valid steward signatures at seq=${event.seq} (required quorum: ${requiredSignatures}).`,
       );
     }
 
@@ -319,6 +354,24 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
         state.quorumThreshold = event.payload.quorumThreshold;
         break;
       }
+      case 'molecular/control/space.lock/v1': {
+        if (event.payload.mode === 'unlocked') {
+          state.lock = {
+            mode: 'unlocked',
+            lockedApps: [],
+          };
+        } else {
+          const lockedBy = event.signatures.find((s) => activeStewards.has(s.signerDid))?.signerDid;
+          state.lock = {
+            mode: event.payload.mode,
+            lockedApps: Array.from(new Set(event.payload.lockedApps ?? [])),
+            ...(lockedBy ? { lockedBy } : {}),
+            lockedAt: event.timestamp,
+            ...(event.payload.reason ? { reason: event.payload.reason } : {}),
+          };
+        }
+        break;
+      }
     }
 
     state.lastSeq = event.seq;
@@ -326,4 +379,66 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
   }
 
   return state;
+}
+
+/**
+ * Evaluates whether a data-plane write by `authorDid` to `entryPath` is blocked
+ * by the Space's materialized emergency lock state (ADR-014 Stage 18c).
+ */
+export function isWriteBlockedByLock(
+  state: MaterializedSpaceState,
+  authorDid: string,
+  entryPath: string,
+): boolean {
+  if (entryPath === '/_meta/control' || entryPath.startsWith('/_meta/control/')) {
+    return false;
+  }
+  if (state.lock.mode === 'unlocked') {
+    return false;
+  }
+
+  if (state.lock.lockedApps.length > 0) {
+    if (!entryPath.startsWith('/apps/')) {
+      return false;
+    }
+    const appId = entryPath.slice('/apps/'.length).split('/')[0] ?? '';
+    if (!state.lock.lockedApps.includes(appId)) {
+      return false;
+    }
+  }
+
+  if (state.lock.mode === 'frozen') {
+    return true;
+  }
+
+  // steward-only mode: only active, non-revoked Stewards may write
+  const member = state.members.get(authorDid);
+  return !(member && member.role === 'steward' && !state.revokedDids.has(authorDid));
+}
+
+const AUTHOR_SCOPED_PATH_RE = /^\/apps\/[^/]+\/by\/(did:key:[^/]+)(?:\/|$)/;
+
+/**
+ * Enforces author isolation on `/apps/<appId>/by/<ownerDid>/*` paths (ADR-014 Stage 18b):
+ * non-steward members may only write or delete under their own `by/<authorDid>` subtree.
+ * Active Stewards remain permitted to moderate/delete any path.
+ */
+export function isAuthorScopedPathViolation(
+  state: MaterializedSpaceState,
+  authorDid: string,
+  entryPath: string,
+): boolean {
+  const match = AUTHOR_SCOPED_PATH_RE.exec(entryPath);
+  if (!match) {
+    return false;
+  }
+  const ownerDid = match[1]!;
+  if (ownerDid === authorDid) {
+    return false;
+  }
+  const member = state.members.get(authorDid);
+  const isActiveSteward = Boolean(
+    member && member.role === 'steward' && !state.revokedDids.has(authorDid),
+  );
+  return !isActiveSteward;
 }

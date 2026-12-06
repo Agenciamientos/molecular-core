@@ -63,6 +63,12 @@ export interface FeedAppOptions {
   appId?: string;
   /** 'private' = encrypted group chat; 'public-read' = open announcement board / microblog. */
   mode: 'private' | 'public-read';
+  /**
+   * When true, new posts are written under `/apps/<appId>/by/<authorDid>/<postId>`
+   * so `ownOnlyApps` UCANs and Control Log author isolation prevent non-steward members
+   * from overwriting or deleting other members' posts (ADR-014 Stage 18b).
+   */
+  authorScoped?: boolean;
 }
 
 export interface ListFeedOptions {
@@ -86,11 +92,41 @@ export class FeedApp {
   private readonly space: SpaceClient;
   private readonly appId: string;
   private readonly mode: 'private' | 'public-read';
+  private readonly authorScoped: boolean;
 
   constructor(options: FeedAppOptions) {
     this.space = options.space;
     this.appId = options.appId ?? DEFAULT_FEED_APP_ID;
     this.mode = options.mode;
+    this.authorScoped = options.authorScoped ?? false;
+  }
+
+  private storageKeyForNewRecord(id: string): string {
+    return this.authorScoped ? `by/${this.space.actor.did}/${id}` : id;
+  }
+
+  private async resolvePostEntry(
+    id: string,
+  ): Promise<{ storageKey: string; record: FeedPostRecord } | null> {
+    const ownKey = `by/${this.space.actor.did}/${id}`;
+    const candidateKeys = this.authorScoped ? [ownKey, id] : [id, ownKey];
+    for (const key of candidateKeys) {
+      const raw = await this.space.getAppJson<unknown>(this.appId, key, this.mode);
+      if (raw) {
+        const parsed = FeedPostRecordSchema.safeParse(raw);
+        if (parsed.success) {
+          return { storageKey: key, record: parsed.data };
+        }
+      }
+    }
+    const items = await this.space.listAppJson<unknown>(this.appId, this.mode);
+    for (const item of items) {
+      const parsed = FeedPostRecordSchema.safeParse(item.data);
+      if (parsed.success && parsed.data.id === id) {
+        return { storageKey: item.id, record: parsed.data };
+      }
+    }
+    return null;
   }
 
   private async assertUniqueSlug(slug: string, excludePostId?: string): Promise<void> {
@@ -133,7 +169,12 @@ export class FeedApp {
       createdAt: new Date(nowMs).toISOString(),
     });
 
-    await this.space.putAppJson(this.appId, record.id, record, this.mode);
+    await this.space.putAppJson(
+      this.appId,
+      this.storageKeyForNewRecord(record.id),
+      record,
+      this.mode,
+    );
     return record;
   }
 
@@ -142,10 +183,11 @@ export class FeedApp {
     input: FeedPostInput,
     nowMs: number = Date.now(),
   ): Promise<FeedPostRecord> {
-    const existing = await this.getPost(id);
-    if (!existing) {
+    const resolved = await this.resolvePostEntry(id);
+    if (!resolved) {
       throw new Error(`Feed post "${id}" not found.`);
     }
+    const existing = resolved.record;
 
     const validated = FeedPostInputSchema.parse(input);
     if (this.mode === 'private' && validated.images && validated.images.length > 0) {
@@ -183,16 +225,13 @@ export class FeedApp {
       updatedAt: new Date(nowMs).toISOString(),
     });
 
-    await this.space.putAppJson(this.appId, updated.id, updated, this.mode);
+    await this.space.putAppJson(this.appId, resolved.storageKey, updated, this.mode);
     return updated;
   }
 
   public async getPost(id: string): Promise<FeedPostRecord | null> {
-    const raw = await this.space.getAppJson<unknown>(this.appId, id, this.mode);
-    if (!raw) {
-      return null;
-    }
-    return FeedPostRecordSchema.parse(raw);
+    const resolved = await this.resolvePostEntry(id);
+    return resolved ? resolved.record : null;
   }
 
   public async getPostBySlug(slug: string): Promise<FeedPostRecord | null> {
@@ -206,9 +245,14 @@ export class FeedApp {
 
   public async listPosts(options?: ListFeedOptions): Promise<FeedPostRecord[]> {
     const items = await this.space.listAppJson<unknown>(this.appId, this.mode);
-    let posts = items
-      .map((item) => FeedPostRecordSchema.parse(item.data))
-      .sort((a, b) => (options?.reverse ? b.id.localeCompare(a.id) : a.id.localeCompare(b.id)));
+    let posts: FeedPostRecord[] = [];
+    for (const item of items) {
+      const parsed = FeedPostRecordSchema.safeParse(item.data);
+      if (parsed.success) {
+        posts.push(parsed.data);
+      }
+    }
+    posts.sort((a, b) => (options?.reverse ? b.id.localeCompare(a.id) : a.id.localeCompare(b.id)));
 
     if (options?.tag) {
       const tag = options.tag;
@@ -226,7 +270,11 @@ export class FeedApp {
   }
 
   public async deletePost(id: string): Promise<void> {
-    await this.space.deleteAppRecord(this.appId, id);
+    const resolved = await this.resolvePostEntry(id);
+    await this.space.deleteAppRecord(
+      this.appId,
+      resolved ? resolved.storageKey : this.storageKeyForNewRecord(id),
+    );
   }
 
   public async pruneFeed(): Promise<{ reclaimedBytes: number }> {

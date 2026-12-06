@@ -159,18 +159,33 @@ export function encodeInitialYjsBody(initialBody: string): string {
 /**
  * Losslessly merges two Yjs state updates and returns both the merged base64url
  * state and the resulting plain-text Markdown projection.
+ * Corrupt/unparseable Yjs blobs are safely ignored so one bad update never crashes editing.
  */
 export function mergeYjsStates(
   stateABase64: string | undefined,
   stateBBase64: string | undefined,
+  fallbackBody?: string,
 ): { body: string; yjsStateBase64: string } {
   const ydoc = new Y.Doc();
   try {
+    let appliedAny = false;
     if (stateABase64) {
-      Y.applyUpdate(ydoc, fromBase64Url(stateABase64));
+      try {
+        Y.applyUpdate(ydoc, fromBase64Url(stateABase64));
+        appliedAny = true;
+      } catch {
+        // Corrupt existing Yjs state; fall back to plain-text body if provided
+      }
+    }
+    if (!appliedAny && fallbackBody && fallbackBody.length > 0) {
+      ydoc.getText('body').insert(0, fallbackBody);
     }
     if (stateBBase64) {
-      Y.applyUpdate(ydoc, fromBase64Url(stateBBase64));
+      try {
+        Y.applyUpdate(ydoc, fromBase64Url(stateBBase64));
+      } catch {
+        // Ignore corrupt incoming Yjs state update
+      }
     }
     const body = ydoc.getText('body').toString();
     const yjsStateBase64 = toBase64Url(Y.encodeStateAsUpdate(ydoc));
@@ -231,6 +246,11 @@ export type DocRecord = z.infer<typeof DocRecordSchema>;
 export interface DocsAppOptions {
   space: SpaceClient;
   appId?: string;
+  /**
+   * When true, newly created docs are written under `/apps/<appId>/by/<authorDid>/<docId>`
+   * to satisfy `ownOnlyApps` UCAN scopes (ADR-014 Stage 18b).
+   */
+  authorScoped?: boolean;
 }
 
 export interface ListDocsOptions {
@@ -254,10 +274,40 @@ function createSortableDocId(timestampMs: number): string {
 export class DocsApp {
   private readonly space: SpaceClient;
   private readonly appId: string;
+  private readonly authorScoped: boolean;
 
   constructor(options: DocsAppOptions) {
     this.space = options.space;
     this.appId = options.appId ?? DEFAULT_DOCS_APP_ID;
+    this.authorScoped = options.authorScoped ?? false;
+  }
+
+  private storageKeyForNewRecord(id: string): string {
+    return this.authorScoped ? `by/${this.space.actor.did}/${id}` : id;
+  }
+
+  private async resolveDocEntry(
+    id: string,
+  ): Promise<{ storageKey: string; record: DocRecord } | null> {
+    const ownKey = `by/${this.space.actor.did}/${id}`;
+    const candidateKeys = this.authorScoped ? [ownKey, id] : [id, ownKey];
+    for (const key of candidateKeys) {
+      const raw = await this.space.getAppJson<unknown>(this.appId, key, 'private');
+      if (raw) {
+        const parsed = DocRecordSchema.safeParse(raw);
+        if (parsed.success) {
+          return { storageKey: key, record: parsed.data };
+        }
+      }
+    }
+    const items = await this.space.listAppJson<unknown>(this.appId, 'private');
+    for (const item of items) {
+      const parsed = DocRecordSchema.safeParse(item.data);
+      if (parsed.success && parsed.data.id === id) {
+        return { storageKey: item.id, record: parsed.data };
+      }
+    }
+    return null;
   }
 
   public async createDoc(input: DocCreateInput, nowMs: number = Date.now()): Promise<DocRecord> {
@@ -287,17 +337,18 @@ export class DocsApp {
       updatedAt: iso,
     });
 
-    await this.space.putAppJson(this.appId, record.id, record, 'private');
+    await this.space.putAppJson(
+      this.appId,
+      this.storageKeyForNewRecord(record.id),
+      record,
+      'private',
+    );
     return record;
   }
 
   public async getDoc(id: string): Promise<DocRecord | null> {
-    const raw = await this.space.getAppJson<unknown>(this.appId, id, 'private');
-    if (!raw) {
-      return null;
-    }
-    const parsed = DocRecordSchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
+    const resolved = await this.resolveDocEntry(id);
+    return resolved ? resolved.record : null;
   }
 
   public async updateDoc(
@@ -305,10 +356,11 @@ export class DocsApp {
     input: DocUpdateInput,
     nowMs: number = Date.now(),
   ): Promise<DocRecord> {
-    const existing = await this.getDoc(id);
-    if (!existing) {
+    const resolved = await this.resolveDocEntry(id);
+    if (!resolved) {
       throw new Error(`Document "${id}" not found.`);
     }
+    const existing = resolved.record;
     const parsed = DocUpdateInputSchema.parse(input);
 
     let nextBody = existing.body;
@@ -316,14 +368,25 @@ export class DocsApp {
 
     if (parsed.yjsStateBase64) {
       // Lossless CRDT merge with any concurrent update already stored in Willow
-      const merged = mergeYjsStates(existing.yjsStateBase64, parsed.yjsStateBase64);
+      const merged = mergeYjsStates(
+        existing.yjsStateBase64,
+        parsed.yjsStateBase64,
+        existing.body,
+      );
       nextBody = merged.body;
       nextYjsStateBase64 = merged.yjsStateBase64;
     } else if (parsed.body !== undefined && parsed.body !== existing.body) {
       // Apply plain-text update onto the existing Y.Doc so history remains coherent
       const ydoc = new Y.Doc();
       try {
-        Y.applyUpdate(ydoc, fromBase64Url(existing.yjsStateBase64));
+        try {
+          Y.applyUpdate(ydoc, fromBase64Url(existing.yjsStateBase64));
+        } catch {
+          // Existing Yjs blob is corrupt; seed cleanly from plain-text body
+          if (existing.body.length > 0) {
+            ydoc.getText('body').insert(0, existing.body);
+          }
+        }
         const ytext = ydoc.getText('body');
         applyMinimalTextDiff(ytext, parsed.body);
         nextBody = ytext.toString();
@@ -360,7 +423,7 @@ export class DocsApp {
       updatedAt: new Date(nowMs).toISOString(),
     });
 
-    await this.space.putAppJson(this.appId, updated.id, updated, 'private');
+    await this.space.putAppJson(this.appId, resolved.storageKey, updated, 'private');
     return updated;
   }
 
@@ -411,7 +474,11 @@ export class DocsApp {
   }
 
   public async deleteDoc(id: string): Promise<void> {
-    await this.space.deleteAppRecord(this.appId, id);
+    const resolved = await this.resolveDocEntry(id);
+    await this.space.deleteAppRecord(
+      this.appId,
+      resolved ? resolved.storageKey : this.storageKeyForNewRecord(id),
+    );
   }
 
   public subscribe(listener: (event: SpaceChangeEvent) => void): () => void {

@@ -3,6 +3,7 @@ import {
   generateEd25519KeyPair,
   generateX25519KeyPair,
   sealDropBoxEnvelope,
+  utf8ToBytes,
 } from '@molecular/protocol';
 import { describe, expect, it } from 'vitest';
 
@@ -288,6 +289,218 @@ describe('SpaceClient (app-neutral substrate)', () => {
     await expect(outsiderClient.deleteAppRecord('storefront', 'site.json')).rejects.toThrow(
       /UNAUTHORIZED_WRITER/,
     );
+    await expect(outsiderClient.pruneApp('storefront')).rejects.toThrow(/UNAUTHORIZED_WRITER/);
     expect(await store.get('/apps/storefront/site.json')).toBeNull();
+  });
+
+  it('isolates poison-pill JSON and corrupt ciphertext entries in listAppJson (Stage 18a)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    const corruptEntries: Array<{ appId: string; recordId: string }> = [];
+
+    const client = await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    const resilientClient = new SpaceClient({
+      store,
+      actor: steward,
+      actorX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+      onCorruptEntry: ({ appId, recordId }) => corruptEntries.push({ appId, recordId }),
+    });
+
+    await client.putAppJson('notes', 'good-1', { text: 'valid private note' }, 'private');
+    await client.putAppJson('feed', 'good-pub', { text: 'valid public post' }, 'public-read');
+
+    // Inject raw poison-pill entries directly via WillowSpaceStore
+    await store.put('/apps/notes/bad-json', utf8ToBytes('not valid json {{{'), {
+      authorDid: steward.did,
+    });
+    await store.put(
+      '/apps/notes/bad-cipher',
+      utf8ToBytes(
+        JSON.stringify({
+          version: 1,
+          alg: 'AES-256-GCM',
+          epochId: 1,
+          iv: 'AAAAAAAAAAAAAAAA',
+          ciphertext: 'AAAAAAAAAAAAAAAAAAAAAA',
+        }),
+      ),
+      { authorDid: steward.did },
+    );
+    await store.put('/apps/feed/bad-pub', utf8ToBytes('<<<not-json>>>'), {
+      authorDid: steward.did,
+    });
+
+    const privateItems = await resilientClient.listAppJson<{ text: string }>('notes', 'private');
+    expect(privateItems).toEqual([{ id: 'good-1', data: { text: 'valid private note' } }]);
+
+    const publicItems = await resilientClient.listAppJson<{ text: string }>('feed', 'public-read');
+    expect(publicItems).toEqual([{ id: 'good-pub', data: { text: 'valid public post' } }]);
+
+    expect(corruptEntries.map((e) => `${e.appId}/${e.recordId}`).sort()).toEqual([
+      'feed/bad-pub',
+      'notes/bad-cipher',
+      'notes/bad-json',
+    ]);
+  });
+
+  it('enforces space.lock locally in SpaceClient and over P2P sync in WillowSpaceStore (Stage 18c)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const member = generateEd25519KeyPair();
+    const memberX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const stewardStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: steward,
+      enforceControlLogAuthorization: true,
+    });
+    const stewardClient = await SpaceClient.createSpace({
+      store: stewardStore,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+    await stewardClient.addMember({
+      targetDid: member.did,
+      targetX25519PublicKey: memberX25519.publicKey,
+      role: 'member',
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX25519.publicKey }],
+    });
+
+    // Freeze Space to steward-only
+    const locked = await stewardClient.lockSpace({
+      mode: 'steward-only',
+      reason: 'Emergency freeze',
+    });
+    expect(locked.lock.mode).toBe('steward-only');
+
+    // Member syncs locked state
+    const memberStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: member,
+      enforceControlLogAuthorization: true,
+    });
+    await memberStore.importArchive(await stewardStore.exportArchive(), 'remote');
+
+    const memberClient = new SpaceClient({
+      store: memberStore,
+      actor: member,
+      actorX25519: memberX25519,
+    });
+
+    // Local write by member is rejected
+    await expect(
+      memberClient.putAppJson('feed', 'p1', { text: 'blocked' }, 'public-read'),
+    ).rejects.toThrow(/SPACE_LOCKED/);
+
+    // Raw Willow write by member attempting to push over P2P to stewardStore is also rejected
+    await memberStore.put('/apps/feed/p1', utf8ToBytes('{"text":"bypass"}'), {
+      authorDid: member.did,
+    });
+    await expect(
+      stewardStore.importArchive(await memberStore.exportArchive(), 'remote'),
+    ).rejects.toThrow(/SPACE_LOCKED/);
+
+    // Steward can still write in steward-only mode
+    await stewardClient.putAppJson('feed', 'steward-notice', { text: 'Space frozen' }, 'public-read');
+    expect(await stewardClient.getAppJson('feed', 'steward-notice', 'public-read')).toEqual({
+      text: 'Space frozen',
+    });
+
+    // Unlock restores member writes
+    const unlocked = await stewardClient.unlockSpace();
+    expect(unlocked.lock.mode).toBe('unlocked');
+  });
+
+  it('prevents non-steward members from modifying another member’s /by/<authorDid>/* path locally and over P2P (Stage 18b)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const alice = generateEd25519KeyPair();
+    const aliceX25519 = generateX25519KeyPair();
+    const bob = generateEd25519KeyPair();
+    const bobX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const stewardStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: steward,
+      enforceControlLogAuthorization: true,
+    });
+    const stewardClient = await SpaceClient.createSpace({
+      store: stewardStore,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+    await stewardClient.addMembersBatch({
+      members: [
+        { targetDid: alice.did, targetX25519PublicKey: aliceX25519.publicKey, role: 'member' },
+        { targetDid: bob.did, targetX25519PublicKey: bobX25519.publicKey, role: 'member' },
+      ],
+      recipients: [{ did: steward.did, x25519PublicKey: stewardX25519.publicKey }],
+    });
+
+    const aliceStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: alice,
+      enforceControlLogAuthorization: true,
+    });
+    await aliceStore.importArchive(await stewardStore.exportArchive(), 'remote');
+    const aliceClient = new SpaceClient({
+      store: aliceStore,
+      actor: alice,
+      actorX25519: aliceX25519,
+    });
+    await aliceClient.putAppJson('group-feed', `by/${alice.did}/post-1`, { text: 'Alice post' }, 'private');
+    await stewardStore.importArchive(await aliceStore.exportArchive(), 'remote');
+
+    const bobStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: bob,
+      enforceControlLogAuthorization: true,
+    });
+    await bobStore.importArchive(await stewardStore.exportArchive(), 'remote');
+    const bobClient = new SpaceClient({
+      store: bobStore,
+      actor: bob,
+      actorX25519: bobX25519,
+    });
+
+    // Bob cannot overwrite or delete Alice's author-scoped post locally
+    await expect(
+      bobClient.putAppJson('group-feed', `by/${alice.did}/post-1`, { text: 'Defaced' }, 'private'),
+    ).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+    await expect(bobClient.deleteAppRecord('group-feed', `by/${alice.did}/post-1`)).rejects.toThrow(
+      /UNAUTHORIZED_WRITER/,
+    );
+
+    // Raw Willow write by Bob attempting to overwrite Alice's path over P2P is rejected by stewardStore
+    await bobStore.put(`/apps/group-feed/by/${alice.did}/post-1`, utf8ToBytes('{"bad":true}'), {
+      authorDid: bob.did,
+    });
+    await expect(
+      stewardStore.importArchive(await bobStore.exportArchive(), 'remote'),
+    ).rejects.toThrow(/UNAUTHORIZED_WRITER/);
+
+    // Steward CAN moderate/delete Alice's author-scoped post
+    await stewardClient.deleteAppRecord('group-feed', `by/${alice.did}/post-1`);
+    expect(await stewardStore.get(`/apps/group-feed/by/${alice.did}/post-1`)).toBeNull();
   });
 });

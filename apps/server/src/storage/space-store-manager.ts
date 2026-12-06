@@ -2,16 +2,26 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { EntryDriverKvStore } from '@earthstar/willow';
-import { createMolecularWillowSchemes, WillowSpaceStore } from '@molecular/core';
+import {
+  createMolecularWillowSchemes,
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  MAX_UINT64,
+  WillowSpaceStore,
+  wouldPruneControlLog,
+} from '@molecular/core';
 import {
   bytesToUtf8,
   type CapabilityGrant,
   type ControlEvent,
   ControlEventSchema,
   fromBase64Url,
+  isAuthorScopedPathViolation,
   isPathCoveredByCapabilities,
+  isWriteBlockedByLock,
   type MaterializedSpaceState,
   replayControlLog,
+  sha256,
+  toBase64Url,
 } from '@molecular/protocol';
 
 import type { ControlPlaneDb } from '../db/control-plane.js';
@@ -49,7 +59,12 @@ export type IngestArchiveResult =
     }
   | {
       ok: false;
-      code: 'QUOTA_EXCEEDED' | 'INVALID_ARCHIVE' | 'UNAUTHORIZED_WRITER' | 'SPACE_NOT_FOUND';
+      code:
+        | 'QUOTA_EXCEEDED'
+        | 'INVALID_ARCHIVE'
+        | 'UNAUTHORIZED_WRITER'
+        | 'SPACE_LOCKED'
+        | 'SPACE_NOT_FOUND';
       message: string;
       nvmeUsedBytes?: number;
       nvmeLimitBytes?: number;
@@ -67,6 +82,9 @@ export class SpaceStoreManager {
   private readonly willowDb: DatabaseSync;
   private readonly payloadsDir: string;
   private readonly controlDb: ControlPlaneDb;
+  private readonly selfHealCorruptPayloads: boolean;
+  private readonly maxClockSkewMs: number;
+  private readonly nowMs: () => number;
   private readonly handles = new Map<string, ManagedSpaceHandle>();
   private readonly spaceLocks = new Map<string, Promise<unknown>>();
   private readonly schemes = createMolecularWillowSchemes();
@@ -96,11 +114,17 @@ export class SpaceStoreManager {
     willowDbPath: string;
     dataDir: string;
     controlDb: ControlPlaneDb;
+    selfHealCorruptPayloads?: boolean;
+    maxClockSkewMs?: number;
+    nowMs?: () => number;
   }) {
     this.willowDb = openSqliteDatabase(options.willowDbPath);
     initWillowKvSchema(this.willowDb);
     this.payloadsDir = path.join(options.dataDir, 'payloads');
     this.controlDb = options.controlDb;
+    this.selfHealCorruptPayloads = options.selfHealCorruptPayloads ?? false;
+    this.maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
   public getHandle(spaceDid: string): ManagedSpaceHandle {
@@ -110,7 +134,9 @@ export class SpaceStoreManager {
     }
 
     const kvDriver = new SqliteKvDriver(this.willowDb, spaceDid);
-    const payloadDriver = new DiskPayloadDriver(this.payloadsDir, spaceDid, this.schemes.payload);
+    const payloadDriver = new DiskPayloadDriver(this.payloadsDir, spaceDid, this.schemes.payload, {
+      selfHealCorruptPayloads: this.selfHealCorruptPayloads,
+    });
     const entryDriver = new EntryDriverKvStore({
       kvDriver,
       namespaceScheme: this.schemes.namespace,
@@ -125,6 +151,8 @@ export class SpaceStoreManager {
       spaceDid,
       entryDriver,
       payloadDriver,
+      maxClockSkewMs: this.maxClockSkewMs,
+      nowMs: this.nowMs,
     });
 
     handle = { store, kvDriver, payloadDriver };
@@ -245,8 +273,9 @@ export class SpaceStoreManager {
 
     const handle = this.getHandle(spaceDid);
 
-    // 1. Validate Control Log consistency & writer authorization
+    // 1. Validate Control Log consistency, timestamp bounds, & writer authorization
     const existingControlEntries = await handle.store.list({ prefix: '/_meta/control' });
+    const existingControlByPath = new Map(existingControlEntries.map((e) => [e.path, e]));
     const mergedControlByPath = new Map<string, ControlEvent>();
     for (const entry of existingControlEntries) {
       mergedControlByPath.set(
@@ -254,6 +283,10 @@ export class SpaceStoreManager {
         ControlEventSchema.parse(JSON.parse(bytesToUtf8(entry.bytes))),
       );
     }
+
+    const maxAllowedTs = Number.isFinite(this.maxClockSkewMs)
+      ? BigInt(this.nowMs()) + BigInt(Math.max(0, Math.trunc(this.maxClockSkewMs)))
+      : null;
 
     const decodedRecords: Array<{ record: ArchiveRecordPreview; payloadBytes: Uint8Array }> = [];
     for (const record of preview.records) {
@@ -267,9 +300,54 @@ export class SpaceStoreManager {
           message: `Invalid base64url payload for path "${record.path}".`,
         };
       }
+
+      let recordTs: bigint;
+      try {
+        recordTs = BigInt(record.timestamp);
+      } catch {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Invalid timestamp for path "${record.path}".`,
+        };
+      }
+      if (recordTs < 0n || recordTs > MAX_UINT64) {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Timestamp for path "${record.path}" is outside uint64 bounds.`,
+        };
+      }
+      if (maxAllowedTs !== null && recordTs > maxAllowedTs) {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Timestamp for path "${record.path}" exceeds allowed future clock skew.`,
+        };
+      }
+
+      if (payloadBytes.byteLength === 0 && wouldPruneControlLog(record.path)) {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Control Log path "${record.path}" is append-only and cannot be deleted or pruned.`,
+        };
+      }
+
       decodedRecords.push({ record, payloadBytes });
 
       if (record.path.startsWith(CONTROL_PREFIX) && payloadBytes.byteLength > 0) {
+        const existingControl = existingControlByPath.get(record.path);
+        if (existingControl) {
+          const incomingHash = toBase64Url(await sha256(payloadBytes));
+          if (incomingHash !== existingControl.hash) {
+            return {
+              ok: false,
+              code: 'INVALID_ARCHIVE',
+              message: `Cannot overwrite committed Control Log entry at "${record.path}".`,
+            };
+          }
+        }
         try {
           const parsedEvent = ControlEventSchema.parse(JSON.parse(bytesToUtf8(payloadBytes)));
           mergedControlByPath.set(record.path, parsedEvent);
@@ -367,6 +445,22 @@ export class SpaceStoreManager {
             ok: false,
             code: 'UNAUTHORIZED_WRITER',
             message: `Capability token does not authorize writes to path "${record.path}".`,
+          };
+        }
+
+        if (isWriteBlockedByLock(resultingState, record.subspaceDid, record.path)) {
+          return {
+            ok: false,
+            code: 'SPACE_LOCKED',
+            message: `Space "${spaceDid}" is currently locked (${resultingState.lock.mode}) for path "${record.path}".`,
+          };
+        }
+
+        if (isAuthorScopedPathViolation(resultingState, record.subspaceDid, record.path)) {
+          return {
+            ok: false,
+            code: 'UNAUTHORIZED_WRITER',
+            message: `Writer ${record.subspaceDid} cannot modify another member's author-scoped path "${record.path}".`,
           };
         }
       }
