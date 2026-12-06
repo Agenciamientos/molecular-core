@@ -225,15 +225,17 @@ describe('@molecular/app-feed — Generic Group Chat & Public Message Feed', () 
 
   it('supports custom slugs with uniqueness and reserved-word validation plus per-post engagement flags', async () => {
     const alice = generateEd25519KeyPair();
+    const aliceX25519 = generateX25519KeyPair();
     const spaceKey = generateEd25519KeyPair();
     const dropbox = generateX25519KeyPair();
 
-    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultActorDid: alice.did });
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: alice });
     const space = await SpaceClient.createSpace({
       store,
-      actor: alice,
       spaceKeyPair: spaceKey,
-      dropboxPubKey: dropbox.publicKey,
+      initialSteward: alice,
+      initialStewardX25519: aliceX25519,
+      dropboxKeyPair: dropbox,
     });
 
     const publicFeed = new FeedApp({ space, mode: 'public-read' });

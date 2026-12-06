@@ -408,6 +408,14 @@ export function isWriteBlockedByLock(
   }
 
   if (state.lock.mode === 'frozen') {
+    // Allow active Stewards to write co-signing proposals under /apps/proposals/* so a frozen
+    // Space can always collect M-of-N Steward unlock signatures.
+    if (entryPath === '/apps/proposals' || entryPath.startsWith('/apps/proposals/')) {
+      const member = state.members.get(authorDid);
+      if (member && member.role === 'steward' && !state.revokedDids.has(authorDid)) {
+        return false;
+      }
+    }
     return true;
   }
 

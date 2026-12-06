@@ -3,6 +3,7 @@ import {
   bytesToUtf8,
   type ControlEvent,
   ControlEventSchema,
+  countValidStorefrontDraftApprovals,
   decryptAppRecord,
   type DropBoxEnvelope,
   type DropBoxInnerPayload,
@@ -11,16 +12,28 @@ import {
   type EncryptedAppRecord,
   EncryptedAppRecordSchema,
   generateEpochKey,
+  type GovernanceProposal,
+  GovernanceProposalSchema,
   isAuthorScopedPathViolation,
   isWriteBlockedByLock,
   type MaterializedSpaceState,
   openDropBoxEnvelope,
+  PROPOSALS_APP_ID,
+  type ProposalStatus,
   replayControlLog,
   signControlEvent,
+  signStorefrontDraftApproval,
+  type SiteDocument,
+  SiteDocumentSchema,
+  type SpaceProposal,
+  SpaceProposalSchema,
   type SpaceRole,
   type SpaceStore,
+  type StorefrontDraftProposal,
+  StorefrontDraftProposalSchema,
   toBase64Url,
   type UnsignedControlEvent,
+  type UnsignedGovernanceControlEvent,
   unwrapEpochKey,
   utf8ToBytes,
   wrapEpochKeyForRecipient,
@@ -646,6 +659,317 @@ export class SpaceClient {
       },
       options?.signers ?? [this.actor],
     );
+  }
+
+  /**
+   * Updates the Space's M-of-N Steward quorum threshold (`policy.update`).
+   */
+  public async updateQuorumThreshold(
+    quorumThreshold: number,
+    signers: Ed25519KeyPair[] = [this.actor],
+    nowIso?: string,
+  ): Promise<MaterializedSpaceState> {
+    return this.appendControlEvent(
+      {
+        type: 'molecular/control/policy.update/v1',
+        payload: { quorumThreshold },
+        timestamp: nowIso,
+      },
+      signers,
+    );
+  }
+
+  private getActiveStewardDids(state: MaterializedSpaceState): Set<string> {
+    const stewards = new Set<string>();
+    for (const [did, member] of state.members.entries()) {
+      if (member.role === 'steward' && !state.revokedDids.has(did)) {
+        stewards.add(did);
+      }
+    }
+    return stewards;
+  }
+
+  private assertActiveSteward(state: MaterializedSpaceState): Set<string> {
+    const stewards = this.getActiveStewardDids(state);
+    if (!stewards.has(this.actor.did)) {
+      throw new Error(
+        `UNAUTHORIZED_WRITER: Actor ${this.actor.did} must be an active Steward of ${this.spaceDid}.`,
+      );
+    }
+    return stewards;
+  }
+
+  private async resolveProposalEntry(
+    proposalId: string,
+  ): Promise<{ storageKey: string; proposal: SpaceProposal } | null> {
+    const items = await this.listAppJson<unknown>(PROPOSALS_APP_ID, 'private');
+    for (const item of items) {
+      const parsed = SpaceProposalSchema.safeParse(item.data);
+      if (parsed.success && parsed.data.id === proposalId) {
+        return { storageKey: item.id, proposal: parsed.data };
+      }
+    }
+    return null;
+  }
+
+  public async listProposals(options?: { status?: ProposalStatus }): Promise<SpaceProposal[]> {
+    const items = await this.listAppJson<unknown>(PROPOSALS_APP_ID, 'private');
+    const proposals: SpaceProposal[] = [];
+    for (const item of items) {
+      const parsed = SpaceProposalSchema.safeParse(item.data);
+      if (parsed.success) {
+        if (!options?.status || parsed.data.status === options.status) {
+          proposals.push(parsed.data);
+        }
+      }
+    }
+    return proposals.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /**
+   * Creates a Steward governance proposal for M-of-N co-signing (ADR-014 Stage 18d).
+   * If `quorumThreshold <= 1` (or 1-of-N emergency freeze), commits immediately.
+   */
+  public async createGovernanceProposal(
+    eventDraft: {
+      type: Exclude<ControlEvent['type'], 'molecular/control/space.genesis/v1'>;
+      payload: unknown;
+      timestamp?: string;
+    },
+    options?: { summary?: string; nowIso?: string },
+  ): Promise<{ proposal: GovernanceProposal; committed: boolean; state: MaterializedSpaceState }> {
+    const existingEvents = await this.loadControlEvents();
+    const currentState = await replayControlLog(existingEvents);
+    this.assertActiveSteward(currentState);
+
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const nextSeq = currentState.lastSeq + 1;
+    const unsignedEvent = {
+      type: eventDraft.type,
+      spaceDid: this.spaceDid,
+      seq: nextSeq,
+      prev: [currentState.lastHash],
+      timestamp: eventDraft.timestamp ?? nowIso,
+      payload: eventDraft.payload,
+    } as UnsignedGovernanceControlEvent;
+
+    const firstSigned = signControlEvent(unsignedEvent as UnsignedControlEvent, [this.actor]);
+    const id = `prop-${Date.now()}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+
+    const isEmergencyLock =
+      eventDraft.type === 'molecular/control/space.lock/v1' &&
+      (eventDraft.payload as { mode?: string } | null)?.mode !== 'unlocked';
+    const required = isEmergencyLock ? 1 : currentState.quorumThreshold;
+
+    if (required <= 1) {
+      const nextState = await replayControlLog([...existingEvents, firstSigned]);
+      await this.store.put(controlEventPath(nextSeq), utf8ToBytes(JSON.stringify(firstSigned)), {
+        authorDid: this.actor.did,
+      });
+      const proposal = GovernanceProposalSchema.parse({
+        id,
+        kind: 'governance',
+        spaceDid: this.spaceDid,
+        proposedByDid: this.actor.did,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        ...(options?.summary ? { summary: options.summary } : {}),
+        status: 'committed',
+        unsignedEvent,
+        signatures: firstSigned.signatures,
+      });
+      return { proposal, committed: true, state: nextState };
+    }
+
+    const proposal = GovernanceProposalSchema.parse({
+      id,
+      kind: 'governance',
+      spaceDid: this.spaceDid,
+      proposedByDid: this.actor.did,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(options?.summary ? { summary: options.summary } : {}),
+      status: 'pending',
+      unsignedEvent,
+      signatures: firstSigned.signatures,
+    });
+    await this.putAppJson(PROPOSALS_APP_ID, proposal.id, proposal, 'private');
+    return { proposal, committed: false, state: currentState };
+  }
+
+  /**
+   * Co-signs a pending governance proposal as an active Steward; automatically commits
+   * to `/_meta/control` once valid unique Steward signatures reach `quorumThreshold`.
+   */
+  public async approveGovernanceProposal(
+    proposalId: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<{ proposal: GovernanceProposal; committed: boolean; state: MaterializedSpaceState }> {
+    const resolved = await this.resolveProposalEntry(proposalId);
+    if (!resolved || resolved.proposal.kind !== 'governance') {
+      throw new Error(`Governance proposal "${proposalId}" not found.`);
+    }
+    const existing = resolved.proposal;
+    if (existing.status !== 'pending') {
+      throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
+    }
+
+    const existingEvents = await this.loadControlEvents();
+    const currentState = await replayControlLog(existingEvents);
+    const activeStewards = this.assertActiveSteward(currentState);
+
+    const newSig = signControlEvent(existing.unsignedEvent as UnsignedControlEvent, [this.actor])
+      .signatures[0]!;
+    const mergedSigs = [
+      ...existing.signatures.filter((s) => s.signerDid !== this.actor.did),
+      newSig,
+    ];
+
+    const candidateEvent = ControlEventSchema.parse({
+      ...existing.unsignedEvent,
+      signatures: mergedSigs,
+    });
+
+    const uniqueActiveSigners = new Set(
+      mergedSigs.filter((s) => activeStewards.has(s.signerDid)).map((s) => s.signerDid),
+    );
+    const isEmergencyLock =
+      existing.unsignedEvent.type === 'molecular/control/space.lock/v1' &&
+      existing.unsignedEvent.payload.mode !== 'unlocked';
+    const required = isEmergencyLock ? 1 : currentState.quorumThreshold;
+
+    if (uniqueActiveSigners.size >= required) {
+      const nextState = await replayControlLog([...existingEvents, candidateEvent]);
+      await this.store.put(
+        controlEventPath(candidateEvent.seq),
+        utf8ToBytes(JSON.stringify(candidateEvent)),
+        { authorDid: this.actor.did },
+      );
+      const committedProposal = GovernanceProposalSchema.parse({
+        ...existing,
+        status: 'committed',
+        signatures: mergedSigs,
+        updatedAt: nowIso,
+      });
+      await this.putAppJson(PROPOSALS_APP_ID, resolved.storageKey, committedProposal, 'private');
+      return { proposal: committedProposal, committed: true, state: nextState };
+    }
+
+    const updatedProposal = GovernanceProposalSchema.parse({
+      ...existing,
+      signatures: mergedSigs,
+      updatedAt: nowIso,
+    });
+    await this.putAppJson(PROPOSALS_APP_ID, resolved.storageKey, updatedProposal, 'private');
+    return { proposal: updatedProposal, committed: false, state: currentState };
+  }
+
+  /**
+   * Submits a staged public storefront draft under `/apps/proposals/by/<authorDid>/<id>`
+   * for Steward review & M-of-N approval before publishing to `/apps/storefront/site.json`.
+   */
+  public async submitStorefrontDraft(
+    siteDocument: SiteDocument,
+    options?: { summary?: string; nowIso?: string },
+  ): Promise<StorefrontDraftProposal> {
+    const validatedSite = SiteDocumentSchema.parse(siteDocument);
+    if (validatedSite.spaceDid !== this.spaceDid) {
+      throw new Error('Storefront draft spaceDid must match active Space.');
+    }
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const id = `draft-${Date.now()}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
+    const proposal = StorefrontDraftProposalSchema.parse({
+      id,
+      kind: 'storefront-draft',
+      spaceDid: this.spaceDid,
+      proposedByDid: this.actor.did,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(options?.summary ? { summary: options.summary } : {}),
+      status: 'pending',
+      siteDocument: validatedSite,
+      approvals: [],
+    });
+    await this.putAppJson(PROPOSALS_APP_ID, `by/${this.actor.did}/${id}`, proposal, 'private');
+    return proposal;
+  }
+
+  /**
+   * Approves a pending storefront draft as an active Steward; once valid Steward approvals
+   * reach `quorumThreshold`, publishes `siteDocument` to `/apps/storefront/site.json`.
+   */
+  public async approveStorefrontDraft(
+    proposalId: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<{ proposal: StorefrontDraftProposal; committed: boolean }> {
+    const resolved = await this.resolveProposalEntry(proposalId);
+    if (!resolved || resolved.proposal.kind !== 'storefront-draft') {
+      throw new Error(`Storefront draft proposal "${proposalId}" not found.`);
+    }
+    const existing = resolved.proposal;
+    if (existing.status !== 'pending') {
+      throw new Error(`Proposal "${proposalId}" is already ${existing.status}.`);
+    }
+
+    const currentState = await this.loadState();
+    const activeStewards = this.assertActiveSteward(currentState);
+    const sig = signStorefrontDraftApproval(
+      existing.id,
+      this.spaceDid,
+      existing.siteDocument,
+      this.actor,
+    );
+    const mergedApprovals = [
+      ...existing.approvals.filter((a) => a.signerDid !== this.actor.did),
+      sig,
+    ];
+
+    const draftWithApproval = StorefrontDraftProposalSchema.parse({
+      ...existing,
+      approvals: mergedApprovals,
+      updatedAt: nowIso,
+    });
+    const validCount = countValidStorefrontDraftApprovals(draftWithApproval, activeStewards);
+
+    if (validCount >= currentState.quorumThreshold) {
+      await this.putAppJson('storefront', 'site.json', existing.siteDocument, 'public-read');
+      const committed = StorefrontDraftProposalSchema.parse({
+        ...draftWithApproval,
+        status: 'committed',
+      });
+      await this.putAppJson(PROPOSALS_APP_ID, resolved.storageKey, committed, 'private');
+      return { proposal: committed, committed: true };
+    }
+
+    await this.putAppJson(PROPOSALS_APP_ID, resolved.storageKey, draftWithApproval, 'private');
+    return { proposal: draftWithApproval, committed: false };
+  }
+
+  /**
+   * Rejects a pending proposal as an active Steward.
+   */
+  public async rejectProposal(
+    proposalId: string,
+    nowIso: string = new Date().toISOString(),
+  ): Promise<SpaceProposal> {
+    const resolved = await this.resolveProposalEntry(proposalId);
+    if (!resolved) {
+      throw new Error(`Proposal "${proposalId}" not found.`);
+    }
+    const currentState = await this.loadState();
+    this.assertActiveSteward(currentState);
+    if (resolved.proposal.status !== 'pending') {
+      throw new Error(`Proposal "${proposalId}" is already ${resolved.proposal.status}.`);
+    }
+
+    const rejected = SpaceProposalSchema.parse({
+      ...resolved.proposal,
+      status: 'rejected',
+      rejectedByDid: this.actor.did,
+      updatedAt: nowIso,
+    });
+    await this.putAppJson(PROPOSALS_APP_ID, resolved.storageKey, rejected, 'private');
+    return rejected;
   }
 
   private async assertActiveWriter(entryPath?: string): Promise<MaterializedSpaceState> {

@@ -111,6 +111,22 @@ export {
   wrapEpochKeyForRecipient,
 } from './spaces/epoch-crypto.js';
 
+export {
+  countValidStorefrontDraftApprovals,
+  type GovernanceProposal,
+  GovernanceProposalSchema,
+  PROPOSALS_APP_ID,
+  type ProposalStatus,
+  ProposalStatusSchema,
+  signStorefrontDraftApproval,
+  type SpaceProposal,
+  SpaceProposalSchema,
+  type StorefrontDraftProposal,
+  StorefrontDraftProposalSchema,
+  type UnsignedGovernanceControlEvent,
+  UnsignedGovernanceControlEventSchema,
+} from './spaces/proposals.js';
+
 // Spec 03 — Generic Encrypted Drop-Box & Public Storefront
 export {
   DROPBOX_HPKE_ALG,

@@ -3,6 +3,7 @@ import {
   generateEd25519KeyPair,
   generateX25519KeyPair,
   sealDropBoxEnvelope,
+  toBase64Url,
   utf8ToBytes,
 } from '@molecular/protocol';
 import { describe, expect, it } from 'vitest';
@@ -502,5 +503,136 @@ describe('SpaceClient (app-neutral substrate)', () => {
     // Steward CAN moderate/delete Alice's author-scoped post
     await stewardClient.deleteAppRecord('group-feed', `by/${alice.did}/post-1`);
     expect(await stewardStore.get(`/apps/group-feed/by/${alice.did}/post-1`)).toBeNull();
+  });
+
+  it('supports M-of-N governance co-signing proposals and moderated storefront drafts (Stage 18d)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const stewardA = generateEd25519KeyPair();
+    const stewardAX = generateX25519KeyPair();
+    const stewardB = generateEd25519KeyPair();
+    const stewardBX = generateX25519KeyPair();
+    const editor = generateEd25519KeyPair();
+    const editorX = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const storeA = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: stewardA,
+      enforceControlLogAuthorization: true,
+    });
+    const clientA = await SpaceClient.createSpace({
+      store: storeA,
+      spaceKeyPair: spaceKey,
+      initialSteward: stewardA,
+      initialStewardX25519: stewardAX,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    await clientA.addMembersBatch({
+      members: [
+        { targetDid: stewardB.did, targetX25519PublicKey: stewardBX.publicKey, role: 'steward' },
+        { targetDid: editor.did, targetX25519PublicKey: editorX.publicKey, role: 'member' },
+      ],
+      recipients: [{ did: stewardA.did, x25519PublicKey: stewardAX.publicKey }],
+    });
+
+    // Raise quorum to 2-of-2
+    const raised = await clientA.updateQuorumThreshold(2);
+    expect(raised.quorumThreshold).toBe(2);
+
+    // 1-of-2 emergency freeze succeeds immediately
+    const frozen = await clientA.lockSpace({ mode: 'frozen', reason: 'Incident' });
+    expect(frozen.lock.mode).toBe('frozen');
+
+    // Steward A proposes unlock -> stays pending (1/2)
+    const unlockProp = await clientA.createGovernanceProposal(
+      { type: 'molecular/control/space.lock/v1', payload: { mode: 'unlocked' } },
+      { summary: 'Unlock after incident review' },
+    );
+    expect(unlockProp.committed).toBe(false);
+    expect(unlockProp.proposal.status).toBe('pending');
+    expect(unlockProp.proposal.signatures).toHaveLength(1);
+
+    // Steward B syncs and co-signs -> auto-commits and unlocks the Space!
+    const storeB = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: stewardB,
+      enforceControlLogAuthorization: true,
+    });
+    await storeB.importArchive(await storeA.exportArchive(), 'remote');
+    const clientB = new SpaceClient({
+      store: storeB,
+      actor: stewardB,
+      actorX25519: stewardBX,
+    });
+
+    const approvedUnlock = await clientB.approveGovernanceProposal(unlockProp.proposal.id);
+    expect(approvedUnlock.committed).toBe(true);
+    expect(approvedUnlock.proposal.status).toBe('committed');
+    expect(approvedUnlock.state.lock.mode).toBe('unlocked');
+
+    // Sync unlocked state back to A & editor
+    await storeA.importArchive(await storeB.exportArchive(), 'remote');
+    const editorStore = new WillowSpaceStore({
+      spaceDid: spaceKey.did,
+      defaultSigner: editor,
+      enforceControlLogAuthorization: true,
+    });
+    await editorStore.importArchive(await storeB.exportArchive(), 'remote');
+    const editorClient = new SpaceClient({
+      store: editorStore,
+      actor: editor,
+      actorX25519: editorX,
+    });
+
+    // Non-steward submits a storefront draft under /apps/proposals/by/<editorDid>/<id>
+    const draft = await editorClient.submitStorefrontDraft(
+      {
+        version: 1,
+        spaceDid: spaceKey.did,
+        dropboxPubKey: toBase64Url(dropboxKey.publicKey),
+        profile: {
+          name: 'Co-op Bakery',
+          description: 'Fresh sourdough daily',
+          timezone: 'America/Guatemala',
+          theme: 'classic',
+          locale: 'en',
+        },
+        services: [],
+        openingHours: [],
+        busySlots: [],
+        gallery: [],
+        sections: [],
+        navigation: [],
+        updatedAt: '2026-12-05T19:30:00.000Z',
+      },
+      { summary: 'Update bakery title' },
+    );
+    expect(draft.status).toBe('pending');
+    await storeA.importArchive(await editorStore.exportArchive(), 'remote');
+
+    // Steward A approves (1/2) -> not yet published
+    const firstApproval = await clientA.approveStorefrontDraft(draft.id);
+    expect(firstApproval.committed).toBe(false);
+    expect(await clientA.getAppJson('storefront', 'site.json', 'public-read')).toBeNull();
+
+    // Steward B syncs and approves (2/2) -> auto-published to /apps/storefront/site.json!
+    await storeB.importArchive(await storeA.exportArchive(), 'remote');
+    const secondApproval = await clientB.approveStorefrontDraft(draft.id);
+    expect(secondApproval.committed).toBe(true);
+    const liveSite = await clientB.getAppJson<{ profile: { name: string } }>(
+      'storefront',
+      'site.json',
+      'public-read',
+    );
+    expect(liveSite?.profile.name).toBe('Co-op Bakery');
+
+    // Rejecting a pending proposal marks it rejected
+    const toReject = await clientB.createGovernanceProposal(
+      { type: 'molecular/control/policy.update/v1', payload: { quorumThreshold: 1 } },
+      { summary: 'Lower quorum to 1' },
+    );
+    const rejected = await clientB.rejectProposal(toReject.proposal.id);
+    expect(rejected.status).toBe('rejected');
   });
 });
