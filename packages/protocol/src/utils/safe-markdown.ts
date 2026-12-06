@@ -5,11 +5,26 @@ export type SafeMarkdownInline =
   | { type: 'code'; value: string }
   | { type: 'link'; label: string; href: string };
 
+export type SafeMarkdownTableAlign = 'left' | 'center' | 'right' | null;
+
+export interface SafeMarkdownTaskItem {
+  checked: boolean;
+  inlines: SafeMarkdownInline[];
+  lineIndex: number;
+}
+
 export type SafeMarkdownBlock =
   | { type: 'heading'; level: 2 | 3; inlines: SafeMarkdownInline[] }
   | { type: 'paragraph'; inlines: SafeMarkdownInline[] }
   | { type: 'blockquote'; inlines: SafeMarkdownInline[] }
   | { type: 'list'; ordered: boolean; items: SafeMarkdownInline[][] }
+  | { type: 'task_list'; items: SafeMarkdownTaskItem[] }
+  | {
+      type: 'table';
+      headers: SafeMarkdownInline[][];
+      alignments: SafeMarkdownTableAlign[];
+      rows: SafeMarkdownInline[][][];
+    }
   | { type: 'code_block'; language?: string; value: string }
   | { type: 'hr' };
 
@@ -201,6 +216,77 @@ function matchHeading(trimmed: string): { level: 2 | 3; text: string } | null {
   return null;
 }
 
+function matchTaskListItem(trimmed: string): { checked: boolean; text: string } | null {
+  if (
+    (trimmed.startsWith('- [ ] ') || trimmed.startsWith('* [ ] ')) &&
+    trimmed.length > 6
+  ) {
+    return { checked: false, text: trimmed.slice(6).trim() };
+  }
+  if (
+    (trimmed.startsWith('- [x] ') ||
+      trimmed.startsWith('- [X] ') ||
+      trimmed.startsWith('* [x] ') ||
+      trimmed.startsWith('* [X] ')) &&
+    trimmed.length > 6
+  ) {
+    return { checked: true, text: trimmed.slice(6).trim() };
+  }
+  return null;
+}
+
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) {
+    return null;
+  }
+  let inner = trimmed;
+  if (inner.startsWith('|')) inner = inner.slice(1);
+  if (inner.endsWith('|') && !inner.endsWith('\\|')) inner = inner.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && inner[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (inner[i] === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += inner[i];
+  }
+  cells.push(current.trim());
+  return cells.length >= 1 ? cells : null;
+}
+
+function parseTableSeparator(line: string, expectedCols: number): SafeMarkdownTableAlign[] | null {
+  const cells = splitTableRow(line);
+  if (!cells || cells.length !== expectedCols) {
+    return null;
+  }
+  const alignments: SafeMarkdownTableAlign[] = [];
+  for (const raw of cells) {
+    const cell = raw.trim();
+    if (cell.length < 1) return null;
+    const leftColon = cell.startsWith(':');
+    const rightColon = cell.endsWith(':');
+    const core = cell.slice(leftColon ? 1 : 0, rightColon ? cell.length - 1 : cell.length);
+    if (core.length < 1) return null;
+    for (let i = 0; i < core.length; i++) {
+      if (core[i] !== '-') return null;
+    }
+    if (leftColon && rightColon) alignments.push('center');
+    else if (rightColon) alignments.push('right');
+    else if (leftColon) alignments.push('left');
+    else alignments.push(null);
+  }
+  return alignments;
+}
+
 function matchUnorderedListItem(trimmed: string): string | null {
   if ((trimmed.startsWith('- ') || trimmed.startsWith('* ')) && trimmed.length > 2) {
     return trimmed.slice(2).trim();
@@ -305,12 +391,38 @@ export function parseSafeMarkdown(input: string): SafeMarkdownBlock[] {
       continue;
     }
 
+    const taskFirst = matchTaskListItem(trimmed);
+    if (taskFirst !== null) {
+      const items: SafeMarkdownTaskItem[] = [
+        {
+          checked: taskFirst.checked,
+          inlines: parseSafeMarkdownInlines(taskFirst.text),
+          lineIndex: i,
+        },
+      ];
+      i += 1;
+      while (i < lines.length) {
+        const nextTask = matchTaskListItem(lines[i]!.trim());
+        if (nextTask === null) break;
+        items.push({
+          checked: nextTask.checked,
+          inlines: parseSafeMarkdownInlines(nextTask.text),
+          lineIndex: i,
+        });
+        i += 1;
+      }
+      blocks.push({ type: 'task_list', items });
+      continue;
+    }
+
     const ulFirst = matchUnorderedListItem(trimmed);
     if (ulFirst !== null) {
       const items: SafeMarkdownInline[][] = [parseSafeMarkdownInlines(ulFirst)];
       i += 1;
       while (i < lines.length) {
-        const nextItem = matchUnorderedListItem(lines[i]!.trim());
+        const nextLine = lines[i]!.trim();
+        if (matchTaskListItem(nextLine) !== null) break;
+        const nextItem = matchUnorderedListItem(nextLine);
         if (nextItem === null) break;
         items.push(parseSafeMarkdownInlines(nextItem));
         i += 1;
@@ -333,19 +445,55 @@ export function parseSafeMarkdown(input: string): SafeMarkdownBlock[] {
       continue;
     }
 
+    // Pipe table: header line + separator line (`| --- | :---: |`) + 0+ body rows
+    if (i + 1 < lines.length && trimmed.includes('|')) {
+      const headerCells = splitTableRow(trimmed);
+      if (headerCells && headerCells.length >= 2) {
+        const alignments = parseTableSeparator(lines[i + 1]!, headerCells.length);
+        if (alignments) {
+          const headers = headerCells.map((cell) => parseSafeMarkdownInlines(cell));
+          const rows: SafeMarkdownInline[][][] = [];
+          i += 2;
+          while (i < lines.length) {
+            const rowTrimmed = lines[i]!.trim();
+            if (rowTrimmed.length === 0 || !rowTrimmed.includes('|')) break;
+            const rawCells = splitTableRow(rowTrimmed);
+            if (!rawCells) break;
+            const normalizedCells: SafeMarkdownInline[][] = [];
+            for (let c = 0; c < headers.length; c++) {
+              normalizedCells.push(parseSafeMarkdownInlines(rawCells[c] ?? ''));
+            }
+            rows.push(normalizedCells);
+            i += 1;
+          }
+          blocks.push({ type: 'table', headers, alignments, rows });
+          continue;
+        }
+      }
+    }
+
     // Paragraph: collect contiguous regular lines until blank line or another block opener
     const paraLines: string[] = [trimmed];
     i += 1;
     while (i < lines.length) {
       const nextTrimmed = lines[i]!.trim();
+      const startsTable =
+        i + 1 < lines.length &&
+        nextTrimmed.includes('|') &&
+        (() => {
+          const h = splitTableRow(nextTrimmed);
+          return Boolean(h && h.length >= 2 && parseTableSeparator(lines[i + 1]!, h.length));
+        })();
       if (
         nextTrimmed.length === 0 ||
         nextTrimmed.startsWith('```') ||
         isHorizontalRule(nextTrimmed) ||
         matchHeading(nextTrimmed) !== null ||
         matchBlockquoteLine(nextTrimmed) !== null ||
+        matchTaskListItem(nextTrimmed) !== null ||
         matchUnorderedListItem(nextTrimmed) !== null ||
-        matchOrderedListItem(nextTrimmed) !== null
+        matchOrderedListItem(nextTrimmed) !== null ||
+        startsTable
       ) {
         break;
       }
@@ -405,6 +553,37 @@ export function renderSafeMarkdownHtml(input: string): string {
             .join('');
           return `<${tag}>${itemsHtml}</${tag}>`;
         }
+        case 'task_list': {
+          const itemsHtml = block.items
+            .map(
+              (item) =>
+                `<li class="md-task-item"><input type="checkbox" disabled${item.checked ? ' checked' : ''} /> ${renderInlinesHtml(item.inlines)}</li>`,
+            )
+            .join('');
+          return `<ul class="md-task-list">${itemsHtml}</ul>`;
+        }
+        case 'table': {
+          const headCells = block.headers
+            .map((cell, idx) => {
+              const align = block.alignments[idx];
+              const alignAttr = align ? ` style="text-align:${align}"` : '';
+              return `<th${alignAttr}>${renderInlinesHtml(cell)}</th>`;
+            })
+            .join('');
+          const bodyRows = block.rows
+            .map((row) => {
+              const cells = row
+                .map((cell, idx) => {
+                  const align = block.alignments[idx];
+                  const alignAttr = align ? ` style="text-align:${align}"` : '';
+                  return `<td${alignAttr}>${renderInlinesHtml(cell)}</td>`;
+                })
+                .join('');
+              return `<tr>${cells}</tr>`;
+            })
+            .join('');
+          return `<table><thead><tr>${headCells}</tr></thead><tbody>${bodyRows}</tbody></table>`;
+        }
         case 'code_block': {
           const langAttr = block.language
             ? ` class="language-${escapeMarkdownHtml(block.language)}"`
@@ -445,6 +624,19 @@ export function markdownToPlainExcerpt(input: string, maxLength = 220): string {
     } else if (block.type === 'list') {
       for (const item of block.items) {
         parts.push(inlinesToPlainText(item));
+      }
+    } else if (block.type === 'task_list') {
+      for (const item of block.items) {
+        parts.push(inlinesToPlainText(item.inlines));
+      }
+    } else if (block.type === 'table') {
+      for (const h of block.headers) {
+        parts.push(inlinesToPlainText(h));
+      }
+      for (const row of block.rows) {
+        for (const cell of row) {
+          parts.push(inlinesToPlainText(cell));
+        }
       }
     } else {
       parts.push(inlinesToPlainText(block.inlines));

@@ -251,4 +251,6 @@ export {
   renderSafeMarkdownHtml,
   type SafeMarkdownBlock,
   type SafeMarkdownInline,
+  type SafeMarkdownTableAlign,
+  type SafeMarkdownTaskItem,
 } from './utils/safe-markdown.js';

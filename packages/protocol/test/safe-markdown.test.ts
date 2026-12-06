@@ -124,6 +124,52 @@ describe('Safe Markdown AST & HTML renderer', () => {
     expect(html).toContain('&lt;script&gt;nope&lt;/script&gt;');
     expect(html).not.toContain('<script>');
   });
+
+  it('parses and renders task lists (- [ ] / - [x]) and aligned pipe tables safely', () => {
+    const md = [
+      '- [ ] Buy **seeds**',
+      '- [x] Water `beds`',
+      '',
+      '| Item | Qty | Notes |',
+      '| :--- | :---: | ---: |',
+      '| Tomatoes | 12 | **Organic** |',
+      '| <script>x</script> | 3 | A \\| B |',
+    ].join('\n');
+
+    const blocks = parseSafeMarkdown(md);
+    expect(blocks.map((b) => b.type)).toEqual(['task_list', 'table']);
+
+    const taskBlock = blocks[0];
+    if (taskBlock?.type === 'task_list') {
+      expect(taskBlock.items).toHaveLength(2);
+      expect(taskBlock.items[0]?.checked).toBe(false);
+      expect(taskBlock.items[0]?.lineIndex).toBe(0);
+      expect(taskBlock.items[1]?.checked).toBe(true);
+      expect(taskBlock.items[1]?.lineIndex).toBe(1);
+    }
+
+    const tableBlock = blocks[1];
+    if (tableBlock?.type === 'table') {
+      expect(tableBlock.headers).toHaveLength(3);
+      expect(tableBlock.alignments).toEqual(['left', 'center', 'right']);
+      expect(tableBlock.rows).toHaveLength(2);
+    }
+
+    const html = renderSafeMarkdownHtml(md);
+    expect(html).toContain('<ul class="md-task-list">');
+    expect(html).toContain('<input type="checkbox" disabled /> Buy <strong>seeds</strong>');
+    expect(html).toContain('<input type="checkbox" disabled checked /> Water <code>beds</code>');
+    expect(html).toContain('<table><thead><tr>');
+    expect(html).toContain('<th style="text-align:center">Qty</th>');
+    expect(html).toContain('<td style="text-align:right"><strong>Organic</strong></td>');
+    expect(html).toContain('&lt;script&gt;x&lt;/script&gt;');
+    expect(html).toContain('A | B');
+    expect(html).not.toContain('<script>');
+
+    const excerpt = markdownToPlainExcerpt(md, 120);
+    expect(excerpt).toContain('Buy seeds');
+    expect(excerpt).toContain('Tomatoes');
+  });
 });
 
 describe('SiteDocumentSchema gallery & custom sections', () => {
