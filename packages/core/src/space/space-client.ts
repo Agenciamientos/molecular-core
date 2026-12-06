@@ -1,6 +1,7 @@
 import {
   type AppVisibility,
   bytesToUtf8,
+  checkSpaceDataWrite,
   type ControlEvent,
   ControlEventSchema,
   countValidStorefrontDraftApprovals,
@@ -14,8 +15,7 @@ import {
   generateEpochKey,
   type GovernanceProposal,
   GovernanceProposalSchema,
-  isAuthorScopedPathViolation,
-  isWriteBlockedByLock,
+  isLockTightening,
   type MaterializedSpaceState,
   openDropBoxEnvelope,
   PROPOSALS_APP_ID,
@@ -756,10 +756,10 @@ export class SpaceClient {
     const firstSigned = signControlEvent(unsignedEvent as UnsignedControlEvent, [this.actor]);
     const id = `prop-${Date.now()}-${globalThis.crypto.randomUUID().slice(0, 8)}`;
 
-    const isEmergencyLock =
+    const isTighteningLock =
       eventDraft.type === 'molecular/control/space.lock/v1' &&
-      (eventDraft.payload as { mode?: string } | null)?.mode !== 'unlocked';
-    const required = isEmergencyLock ? 1 : currentState.quorumThreshold;
+      isLockTightening(currentState.lock, unsignedEvent.payload as Parameters<typeof isLockTightening>[1]);
+    const required = isTighteningLock ? 1 : currentState.quorumThreshold;
 
     if (required <= 1) {
       const nextState = await replayControlLog([...existingEvents, firstSigned]);
@@ -833,10 +833,10 @@ export class SpaceClient {
     const uniqueActiveSigners = new Set(
       mergedSigs.filter((s) => activeStewards.has(s.signerDid)).map((s) => s.signerDid),
     );
-    const isEmergencyLock =
+    const isTighteningLock =
       existing.unsignedEvent.type === 'molecular/control/space.lock/v1' &&
-      existing.unsignedEvent.payload.mode !== 'unlocked';
-    const required = isEmergencyLock ? 1 : currentState.quorumThreshold;
+      isLockTightening(currentState.lock, existing.unsignedEvent.payload);
+    const required = isTighteningLock ? 1 : currentState.quorumThreshold;
 
     if (uniqueActiveSigners.size >= required) {
       const nextState = await replayControlLog([...existingEvents, candidateEvent]);
@@ -974,20 +974,9 @@ export class SpaceClient {
 
   private async assertActiveWriter(entryPath?: string): Promise<MaterializedSpaceState> {
     const state = await this.loadState();
-    if (state.revokedDids.has(this.actor.did) || !state.members.has(this.actor.did)) {
-      throw new Error(
-        `UNAUTHORIZED_WRITER: Local actor ${this.actor.did} is not an active authorized member of ${this.spaceDid}.`,
-      );
-    }
-    if (entryPath && isWriteBlockedByLock(state, this.actor.did, entryPath)) {
-      throw new Error(
-        `SPACE_LOCKED: Writes to "${entryPath}" are currently blocked (${state.lock.mode}).`,
-      );
-    }
-    if (entryPath && isAuthorScopedPathViolation(state, this.actor.did, entryPath)) {
-      throw new Error(
-        `UNAUTHORIZED_WRITER: Actor ${this.actor.did} cannot modify author-scoped path "${entryPath}".`,
-      );
+    const check = checkSpaceDataWrite(state, this.actor.did, entryPath ?? '/_meta/control');
+    if (!check.allowed) {
+      throw new Error(`${check.code}: ${check.reason}`);
     }
     return state;
   }

@@ -217,6 +217,53 @@ function verifySignatures(
   return verifiedUniqueSigners.size >= requiredCount;
 }
 
+const LOCK_MODE_RANK: Record<SpaceLockMode, number> = {
+  unlocked: 0,
+  'steward-only': 1,
+  frozen: 2,
+};
+
+/**
+ * Returns the canonical Willow path for a Control Log sequence number.
+ */
+export function canonicalControlEventPath(seq: number): string {
+  return `/_meta/control/${String(seq).padStart(8, '0')}`;
+}
+
+/**
+ * Returns true ONLY when `nextPayload` initiates or tightens (never weakens) `current` lock state.
+ * Used to enforce asymmetric quorum (ADR-014 Stage 18e): 1-of-N Stewards can initiate or tighten
+ * an emergency lock, while unlocking or weakening an existing lock requires M-of-N `quorumThreshold`.
+ */
+export function isLockTightening(
+  current: SpaceLockState,
+  nextPayload: SpaceLockPayload,
+): boolean {
+  if (nextPayload.mode === 'unlocked') {
+    return false;
+  }
+  if (current.mode === 'unlocked') {
+    return true;
+  }
+  if (LOCK_MODE_RANK[nextPayload.mode] < LOCK_MODE_RANK[current.mode]) {
+    return false;
+  }
+  const nextApps = Array.from(new Set(nextPayload.lockedApps ?? []));
+  if (current.lockedApps.length === 0 && nextApps.length > 0) {
+    // Narrowing a Space-wide lock to a subset of apps weakens the lock
+    return false;
+  }
+  if (current.lockedApps.length > 0 && nextApps.length > 0) {
+    // Removing any currently locked app weakens the lock
+    for (const appId of current.lockedApps) {
+      if (!nextApps.includes(appId)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * Replays and cryptographically verifies an ordered Space Control Log (/_meta/control),
  * enforcing genesis authority, hash chaining, steward revocations, and M-of-N quorum rules.
@@ -284,10 +331,12 @@ export async function replayControlLog(rawEvents: unknown[]): Promise<Materializ
       }
     }
 
-    // Asymmetric emergency lock threshold (ADR-014):
-    // Any 1 active Steward can freeze/lock immediately; unlocking requires M-of-N quorumThreshold.
+    // Asymmetric emergency lock threshold (ADR-014 Stage 18c / 18e):
+    // Any 1 active Steward can initiate or tighten a lock immediately;
+    // unlocking or weakening an active lock requires M-of-N quorumThreshold.
     const requiredSignatures =
-      event.type === 'molecular/control/space.lock/v1' && event.payload.mode !== 'unlocked'
+      event.type === 'molecular/control/space.lock/v1' &&
+      isLockTightening(state.lock, event.payload)
         ? 1
         : state.quorumThreshold;
 
@@ -449,4 +498,98 @@ export function isAuthorScopedPathViolation(
     member && member.role === 'steward' && !state.revokedDids.has(authorDid),
   );
   return !isActiveSteward;
+}
+
+export type SpaceWriteCheckResult =
+  | { allowed: true }
+  | { allowed: false; code: 'UNAUTHORIZED_WRITER' | 'SPACE_LOCKED'; reason: string };
+
+/**
+ * Authoritative Space-level write authorization check shared by SpaceClient, WillowSpaceStore
+ * (P2P), and SpaceStoreManager (server) (ADR-014 Stage 18e):
+ * - Enforces active non-revoked membership
+ * - Blocks read-only `guest` role from all data-plane writes
+ * - Enforces `member.allowedApps` when configured in `/_meta/control`
+ * - Restricts flat `/apps/proposals/<id>` governance proposals to active Stewards
+ * - Enforces `space.lock` and `/apps/<appId>/by/<authorDid>/*` author isolation
+ */
+export function checkSpaceDataWrite(
+  state: MaterializedSpaceState,
+  authorDid: string,
+  entryPath: string,
+): SpaceWriteCheckResult {
+  const member = state.members.get(authorDid);
+  if (!member || state.revokedDids.has(authorDid)) {
+    return {
+      allowed: false,
+      code: 'UNAUTHORIZED_WRITER',
+      reason: `Writer ${authorDid} is not an active authorized member of ${state.spaceDid}.`,
+    };
+  }
+
+  const isControlPath =
+    entryPath === '/_meta/control' || entryPath.startsWith('/_meta/control/');
+  if (isControlPath) {
+    return { allowed: true };
+  }
+
+  const isSteward = member.role === 'steward';
+
+  if (member.role === 'guest') {
+    return {
+      allowed: false,
+      code: 'UNAUTHORIZED_WRITER',
+      reason: `Guest member ${authorDid} has read-only access and cannot write to "${entryPath}".`,
+    };
+  }
+
+  if (!isSteward && member.allowedApps && member.allowedApps.length > 0) {
+    if (!entryPath.startsWith('/apps/')) {
+      return {
+        allowed: false,
+        code: 'UNAUTHORIZED_WRITER',
+        reason: `Member ${authorDid} is scoped to allowedApps and cannot write to "${entryPath}".`,
+      };
+    }
+    const appId = entryPath.slice('/apps/'.length).split('/')[0] ?? '';
+    if (!member.allowedApps.includes(appId)) {
+      return {
+        allowed: false,
+        code: 'UNAUTHORIZED_WRITER',
+        reason: `Member ${authorDid} is not authorized to write to app "${appId}".`,
+      };
+    }
+  }
+
+  // Flat /apps/proposals/<id> governance proposals are Steward-only;
+  // non-steward drafts must live under /apps/proposals/by/<authorDid>/*.
+  if (
+    !isSteward &&
+    (entryPath === '/apps/proposals' ||
+      (entryPath.startsWith('/apps/proposals/') && !entryPath.startsWith('/apps/proposals/by/')))
+  ) {
+    return {
+      allowed: false,
+      code: 'UNAUTHORIZED_WRITER',
+      reason: `Only active Stewards may write governance proposals at "${entryPath}".`,
+    };
+  }
+
+  if (isWriteBlockedByLock(state, authorDid, entryPath)) {
+    return {
+      allowed: false,
+      code: 'SPACE_LOCKED',
+      reason: `Writes to "${entryPath}" are currently blocked (${state.lock.mode}).`,
+    };
+  }
+
+  if (isAuthorScopedPathViolation(state, authorDid, entryPath)) {
+    return {
+      allowed: false,
+      code: 'UNAUTHORIZED_WRITER',
+      reason: `Writer ${authorDid} cannot modify another member's author-scoped path "${entryPath}".`,
+    };
+  }
+
+  return { allowed: true };
 }

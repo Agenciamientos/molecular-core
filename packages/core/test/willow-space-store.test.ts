@@ -291,4 +291,29 @@ describe('WillowSpaceStore (ADR-003)', () => {
     const intact = await peerStore.get('/apps/feed/post-1');
     expect(bytesToUtf8(intact!.bytes)).toBe('{"text":"legit"}');
   });
+
+  it('rejects non-canonical /_meta/control/* paths locally and on importArchive (Stage 18e)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const steward = generateEd25519KeyPair();
+    const stewardX25519 = generateX25519KeyPair();
+    const dropboxKey = generateX25519KeyPair();
+
+    const store = new WillowSpaceStore({ spaceDid: spaceKey.did, defaultSigner: steward });
+    await SpaceClient.createSpace({
+      store,
+      spaceKeyPair: spaceKey,
+      initialSteward: steward,
+      initialStewardX25519: stewardX25519,
+      dropboxKeyPair: dropboxKey,
+    });
+
+    const genesisEntry = await store.get('/_meta/control/00000000');
+    expect(genesisEntry).not.toBeNull();
+
+    // Attempting to write seq=0 genesis at a non-canonical path must be rejected
+    await expect(
+      store.put('/_meta/control/zzz-dup', genesisEntry!.bytes, { authorDid: steward.did }),
+    ).rejects.toThrow(/Non-canonical Control Log path/);
+    await store.close();
+  });
 });

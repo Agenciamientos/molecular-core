@@ -6,18 +6,20 @@ import {
   createMolecularWillowSchemes,
   DEFAULT_MAX_CLOCK_SKEW_MS,
   MAX_UINT64,
+  stringPathToWillowPath,
+  willowPathToStringPath,
   WillowSpaceStore,
   wouldPruneControlLog,
 } from '@molecular/core';
 import {
   bytesToUtf8,
+  canonicalControlEventPath,
   type CapabilityGrant,
+  checkSpaceDataWrite,
   type ControlEvent,
   ControlEventSchema,
   fromBase64Url,
-  isAuthorScopedPathViolation,
   isPathCoveredByCapabilities,
-  isWriteBlockedByLock,
   type MaterializedSpaceState,
   replayControlLog,
   sha256,
@@ -72,6 +74,8 @@ export type IngestArchiveResult =
     };
 
 const CONTROL_PREFIX = '/_meta/control/';
+export const DEFAULT_MAX_ARCHIVE_BYTES = 16 * 1024 * 1024; // 16 MB
+export const DEFAULT_MAX_ARCHIVE_RECORDS = 2_000;
 
 /**
  * Manages blind-seeded WillowSpaceStore instances backed by node:sqlite + NVMe payload files.
@@ -84,6 +88,8 @@ export class SpaceStoreManager {
   private readonly controlDb: ControlPlaneDb;
   private readonly selfHealCorruptPayloads: boolean;
   private readonly maxClockSkewMs: number;
+  private readonly maxArchiveBytes: number;
+  private readonly maxArchiveRecords: number;
   private readonly nowMs: () => number;
   private readonly handles = new Map<string, ManagedSpaceHandle>();
   private readonly spaceLocks = new Map<string, Promise<unknown>>();
@@ -116,6 +122,8 @@ export class SpaceStoreManager {
     controlDb: ControlPlaneDb;
     selfHealCorruptPayloads?: boolean;
     maxClockSkewMs?: number;
+    maxArchiveBytes?: number;
+    maxArchiveRecords?: number;
     nowMs?: () => number;
   }) {
     this.willowDb = openSqliteDatabase(options.willowDbPath);
@@ -124,6 +132,8 @@ export class SpaceStoreManager {
     this.controlDb = options.controlDb;
     this.selfHealCorruptPayloads = options.selfHealCorruptPayloads ?? false;
     this.maxClockSkewMs = options.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
+    this.maxArchiveBytes = options.maxArchiveBytes ?? DEFAULT_MAX_ARCHIVE_BYTES;
+    this.maxArchiveRecords = options.maxArchiveRecords ?? DEFAULT_MAX_ARCHIVE_RECORDS;
     this.nowMs = options.nowMs ?? (() => Date.now());
   }
 
@@ -249,6 +259,14 @@ export class SpaceStoreManager {
       };
     }
 
+    if (archiveBytes.byteLength > this.maxArchiveBytes) {
+      return {
+        ok: false,
+        code: 'INVALID_ARCHIVE',
+        message: `Archive exceeds maximum allowed size (${this.maxArchiveBytes} bytes).`,
+      };
+    }
+
     let preview: ArchivePreview;
     try {
       preview = JSON.parse(bytesToUtf8(archiveBytes)) as ArchivePreview;
@@ -271,9 +289,17 @@ export class SpaceStoreManager {
       };
     }
 
+    if (preview.records.length > this.maxArchiveRecords) {
+      return {
+        ok: false,
+        code: 'INVALID_ARCHIVE',
+        message: `Archive exceeds maximum allowed record count (${this.maxArchiveRecords}).`,
+      };
+    }
+
     const handle = this.getHandle(spaceDid);
 
-    // 1. Validate Control Log consistency, timestamp bounds, & writer authorization
+    // 1. Validate Control Log consistency, canonical paths, timestamp bounds, & writer authorization
     const existingControlEntries = await handle.store.list({ prefix: '/_meta/control' });
     const existingControlByPath = new Map(existingControlEntries.map((e) => [e.path, e]));
     const mergedControlByPath = new Map<string, ControlEvent>();
@@ -288,8 +314,24 @@ export class SpaceStoreManager {
       ? BigInt(this.nowMs()) + BigInt(Math.max(0, Math.trunc(this.maxClockSkewMs)))
       : null;
 
-    const decodedRecords: Array<{ record: ArchiveRecordPreview; payloadBytes: Uint8Array }> = [];
+    const decodedRecords: Array<{
+      record: ArchiveRecordPreview;
+      normalizedPath: string;
+      timestamp: bigint;
+      payloadBytes: Uint8Array;
+    }> = [];
     for (const record of preview.records) {
+      let normalizedPath: string;
+      try {
+        normalizedPath = willowPathToStringPath(stringPathToWillowPath(record.path));
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'INVALID_ARCHIVE',
+          message: `Invalid path "${record.path}": ${err instanceof Error ? err.message : 'invalid path'}`,
+        };
+      }
+
       let payloadBytes: Uint8Array;
       try {
         payloadBytes = fromBase64Url(record.payloadBase64);
@@ -297,7 +339,7 @@ export class SpaceStoreManager {
         return {
           ok: false,
           code: 'INVALID_ARCHIVE',
-          message: `Invalid base64url payload for path "${record.path}".`,
+          message: `Invalid base64url payload for path "${normalizedPath}".`,
         };
       }
 
@@ -308,54 +350,62 @@ export class SpaceStoreManager {
         return {
           ok: false,
           code: 'INVALID_ARCHIVE',
-          message: `Invalid timestamp for path "${record.path}".`,
+          message: `Invalid timestamp for path "${normalizedPath}".`,
         };
       }
       if (recordTs < 0n || recordTs > MAX_UINT64) {
         return {
           ok: false,
           code: 'INVALID_ARCHIVE',
-          message: `Timestamp for path "${record.path}" is outside uint64 bounds.`,
+          message: `Timestamp for path "${normalizedPath}" is outside uint64 bounds.`,
         };
       }
       if (maxAllowedTs !== null && recordTs > maxAllowedTs) {
         return {
           ok: false,
           code: 'INVALID_ARCHIVE',
-          message: `Timestamp for path "${record.path}" exceeds allowed future clock skew.`,
+          message: `Timestamp for path "${normalizedPath}" exceeds allowed future clock skew.`,
         };
       }
 
-      if (payloadBytes.byteLength === 0 && wouldPruneControlLog(record.path)) {
+      if (payloadBytes.byteLength === 0 && wouldPruneControlLog(normalizedPath)) {
         return {
           ok: false,
           code: 'INVALID_ARCHIVE',
-          message: `Control Log path "${record.path}" is append-only and cannot be deleted or pruned.`,
+          message: `Control Log path "${normalizedPath}" is append-only and cannot be deleted or pruned.`,
         };
       }
 
-      decodedRecords.push({ record, payloadBytes });
+      decodedRecords.push({ record, normalizedPath, timestamp: recordTs, payloadBytes });
 
-      if (record.path.startsWith(CONTROL_PREFIX) && payloadBytes.byteLength > 0) {
-        const existingControl = existingControlByPath.get(record.path);
+      if (normalizedPath.startsWith(CONTROL_PREFIX) && payloadBytes.byteLength > 0) {
+        const existingControl = existingControlByPath.get(normalizedPath);
         if (existingControl) {
           const incomingHash = toBase64Url(await sha256(payloadBytes));
           if (incomingHash !== existingControl.hash) {
             return {
               ok: false,
               code: 'INVALID_ARCHIVE',
-              message: `Cannot overwrite committed Control Log entry at "${record.path}".`,
+              message: `Cannot overwrite committed Control Log entry at "${normalizedPath}".`,
             };
           }
         }
         try {
           const parsedEvent = ControlEventSchema.parse(JSON.parse(bytesToUtf8(payloadBytes)));
-          mergedControlByPath.set(record.path, parsedEvent);
+          const expectedPath = canonicalControlEventPath(parsedEvent.seq);
+          if (normalizedPath !== expectedPath) {
+            return {
+              ok: false,
+              code: 'INVALID_ARCHIVE',
+              message: `Non-canonical Control Log path "${normalizedPath}" (expected "${expectedPath}").`,
+            };
+          }
+          mergedControlByPath.set(normalizedPath, parsedEvent);
         } catch (err) {
           return {
             ok: false,
             code: 'INVALID_ARCHIVE',
-            message: `Invalid control event at "${record.path}": ${err instanceof Error ? err.message : 'parse error'}`,
+            message: `Invalid control event at "${normalizedPath}": ${err instanceof Error ? err.message : 'parse error'}`,
           };
         }
       }
@@ -366,7 +416,7 @@ export class SpaceStoreManager {
 
     // Include 0-byte tombstones and all subspaces from the full committed archive so
     // re-echoed historical records/tombstones are never misclassified as new writes.
-    const existingCommittedTsByAuthorPath = new Map<string, number>();
+    const existingCommittedTsByAuthorPath = new Map<string, bigint>();
     try {
       const currentArchive = JSON.parse(
         bytesToUtf8(await handle.store.exportArchive()),
@@ -374,7 +424,7 @@ export class SpaceStoreManager {
       if (Array.isArray(currentArchive.records)) {
         for (const rec of currentArchive.records) {
           const key = `${rec.path}\0${rec.subspaceDid}`;
-          const ts = Number(rec.timestamp);
+          const ts = BigInt(rec.timestamp);
           const prev = existingCommittedTsByAuthorPath.get(key);
           if (prev === undefined || ts > prev) {
             existingCommittedTsByAuthorPath.set(key, ts);
@@ -383,6 +433,14 @@ export class SpaceStoreManager {
       }
     } catch {
       // Fallback to live entries if archive export fails
+    }
+
+    if (mergedControlByPath.size === 0 && decodedRecords.length > 0) {
+      return {
+        ok: false,
+        code: 'UNAUTHORIZED_WRITER',
+        message: 'Archive cannot be ingested before Space Control Log (space.genesis) is initialized.',
+      };
     }
 
     let resultingState: MaterializedSpaceState | null = null;
@@ -408,80 +466,79 @@ export class SpaceStoreManager {
         };
       }
 
-      for (const { record } of decodedRecords) {
+      for (const { record, normalizedPath, timestamp } of decodedRecords) {
         // Historical entries (including 0-byte tombstones) already committed by the same
         // author remain valid; enforce active-member & capability scope strictly on new/updated writes.
         const committedTs = existingCommittedTsByAuthorPath.get(
-          `${record.path}\0${record.subspaceDid}`,
+          `${normalizedPath}\0${record.subspaceDid}`,
         );
-        if (committedTs !== undefined && Number(record.timestamp) <= committedTs) {
+        if (committedTs !== undefined && timestamp <= committedTs) {
           continue;
         }
-        const existing = existingByPath.get(record.path);
+        const existing = existingByPath.get(normalizedPath);
         const alreadyCommittedBySameAuthor =
           existing !== undefined &&
           existing.authorDid === record.subspaceDid &&
-          Number(record.timestamp) <= existing.timestamp;
+          timestamp <= BigInt(existing.timestamp);
         if (alreadyCommittedBySameAuthor) {
           continue;
         }
 
-        if (
-          !resultingState.members.has(record.subspaceDid) ||
-          resultingState.revokedDids.has(record.subspaceDid)
-        ) {
+        const writeCheck = checkSpaceDataWrite(resultingState, record.subspaceDid, normalizedPath);
+        if (!writeCheck.allowed) {
           return {
             ok: false,
-            code: 'UNAUTHORIZED_WRITER',
-            message: `Writer ${record.subspaceDid} is not an active authorized member of ${spaceDid}.`,
+            code: writeCheck.code,
+            message: writeCheck.reason,
           };
         }
 
         if (
           capabilityCaps &&
-          !isPathCoveredByCapabilities(record.path, capabilityCaps, 'app/write')
+          !isPathCoveredByCapabilities(normalizedPath, capabilityCaps, 'app/write')
         ) {
           return {
             ok: false,
             code: 'UNAUTHORIZED_WRITER',
-            message: `Capability token does not authorize writes to path "${record.path}".`,
-          };
-        }
-
-        if (isWriteBlockedByLock(resultingState, record.subspaceDid, record.path)) {
-          return {
-            ok: false,
-            code: 'SPACE_LOCKED',
-            message: `Space "${spaceDid}" is currently locked (${resultingState.lock.mode}) for path "${record.path}".`,
-          };
-        }
-
-        if (isAuthorScopedPathViolation(resultingState, record.subspaceDid, record.path)) {
-          return {
-            ok: false,
-            code: 'UNAUTHORIZED_WRITER',
-            message: `Writer ${record.subspaceDid} cannot modify another member's author-scoped path "${record.path}".`,
+            message: `Capability token does not authorize writes to path "${normalizedPath}".`,
           };
         }
       }
     }
 
-    // 2. Estimate byte delta & enforce per-account NVMe quota (never blocking pure deletes/prunes!)
+    // 2. Estimate byte delta & enforce per-account NVMe quota (never blocking real deletes/prunes,
+    //    while counting ghost 0-byte tombstones for nonexistent paths to prevent SQLite metadata floods!)
 
     let addedBytes = 0;
     let reclaimedEstimate = 0;
     let hasNonZeroWrite = false;
     const prunedPrefixes: string[] = [];
 
-    for (const { record, payloadBytes } of decodedRecords) {
-      const existing = existingByPath.get(record.path);
+    for (const { record, normalizedPath, timestamp, payloadBytes } of decodedRecords) {
+      const existing = existingByPath.get(normalizedPath);
       if (payloadBytes.byteLength === 0) {
-        prunedPrefixes.push(record.path);
+        const committedTs = existingCommittedTsByAuthorPath.get(
+          `${normalizedPath}\0${record.subspaceDid}`,
+        );
+        if (committedTs !== undefined && timestamp <= committedTs) {
+          continue;
+        }
+        const matchesExisting =
+          existing !== undefined ||
+          [...existingByPath.keys()].some(
+            (p) => normalizedPath === '/' || p === normalizedPath || p.startsWith(`${normalizedPath}/`),
+          );
+        if (matchesExisting) {
+          prunedPrefixes.push(normalizedPath);
+        } else {
+          // Ghost 0-byte tombstone for a nonexistent path still consumes metadata bytes in SQLite
+          hasNonZeroWrite = true;
+          addedBytes += 160;
+        }
         continue;
       }
 
-      const incomingTs = Number(record.timestamp);
-      if (existing && incomingTs <= existing.timestamp) {
+      if (existing && timestamp <= BigInt(existing.timestamp)) {
         // Already stored or superseded; no additional bytes
         continue;
       }

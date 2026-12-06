@@ -11,14 +11,14 @@ import {
 } from '@jsr/earthstar__willow-utils';
 import {
   bytesToUtf8,
+  canonicalControlEventPath,
+  checkSpaceDataWrite,
   type ControlEvent,
   ControlEventSchema,
   decodeEd25519DidKey,
   type Ed25519KeyPair,
   encodeEd25519DidKey,
   fromBase64Url,
-  isAuthorScopedPathViolation,
-  isWriteBlockedByLock,
   type ListOptions,
   replayControlLog,
   sha256,
@@ -257,6 +257,13 @@ export class WillowSpaceStore implements SpaceStore {
             `Cannot overwrite committed Control Log entry at "${normalizedPath}"; /_meta/control is append-only.`,
           );
         }
+      }
+      const parsedControl = ControlEventSchema.parse(JSON.parse(bytesToUtf8(bytes)));
+      const expectedPath = canonicalControlEventPath(parsedControl.seq);
+      if (normalizedPath !== expectedPath) {
+        throw new Error(
+          `Non-canonical Control Log path "${normalizedPath}": expected "${expectedPath}".`,
+        );
       }
     }
 
@@ -585,6 +592,12 @@ export class WillowSpaceStore implements SpaceStore {
           );
         }
         const parsedControl = ControlEventSchema.parse(JSON.parse(bytesToUtf8(payloadBytes)));
+        const expectedPath = canonicalControlEventPath(parsedControl.seq);
+        if (normalizedPath !== expectedPath) {
+          throw new Error(
+            `Rejected archive entry at "${normalizedPath}": non-canonical Control Log path (expected "${expectedPath}").`,
+          );
+        }
         if (this.enforceControlLogAuthorization) {
           mergedControlByPath.set(normalizedPath, parsedControl);
         }
@@ -635,29 +648,13 @@ export class WillowSpaceStore implements SpaceStore {
         if (committedTs !== undefined && item.timestamp <= committedTs) {
           continue;
         }
-        if (
-          !resultingState.members.has(item.record.subspaceDid) ||
-          resultingState.revokedDids.has(item.record.subspaceDid)
-        ) {
-          throw new Error(
-            `UNAUTHORIZED_WRITER: Writer ${item.record.subspaceDid} is not an active authorized member of ${this.spaceDid}.`,
-          );
-        }
-        if (isWriteBlockedByLock(resultingState, item.record.subspaceDid, item.normalizedPath)) {
-          throw new Error(
-            `SPACE_LOCKED: Writes to "${item.normalizedPath}" are blocked (${resultingState.lock.mode}).`,
-          );
-        }
-        if (
-          isAuthorScopedPathViolation(
-            resultingState,
-            item.record.subspaceDid,
-            item.normalizedPath,
-          )
-        ) {
-          throw new Error(
-            `UNAUTHORIZED_WRITER: Writer ${item.record.subspaceDid} cannot modify author-scoped path "${item.normalizedPath}".`,
-          );
+        const writeCheck = checkSpaceDataWrite(
+          resultingState,
+          item.record.subspaceDid,
+          item.normalizedPath,
+        );
+        if (!writeCheck.allowed) {
+          throw new Error(`${writeCheck.code}: ${writeCheck.reason}`);
         }
       }
     }

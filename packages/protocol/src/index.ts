@@ -80,12 +80,15 @@ export {
 export {
   type AppVisibility,
   AppVisibilitySchema,
+  canonicalControlEventPath,
+  checkSpaceDataWrite,
   type ControlEvent,
   ControlEventSchema,
   type ControlEventSignature,
   hashControlEvent,
   type InstalledAppRecord,
   isAuthorScopedPathViolation,
+  isLockTightening,
   isWriteBlockedByLock,
   type MaterializedSpaceState,
   replayControlLog,
@@ -96,6 +99,7 @@ export {
   SpaceLockPayloadSchema,
   type SpaceLockState,
   type SpaceMemberRecord,
+  type SpaceWriteCheckResult,
   type UnsignedControlEvent,
 } from './spaces/control-log.js';
 export {

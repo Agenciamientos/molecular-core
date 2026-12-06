@@ -9,6 +9,7 @@ import {
   verifyCapabilityChain,
 } from '../src/spaces/capabilities.js';
 import {
+  checkSpaceDataWrite,
   hashControlEvent,
   isWriteBlockedByLock,
   replayControlLog,
@@ -406,6 +407,121 @@ describe('Spec 02 — Spaces, Roles & Capabilities', () => {
     expect(unlockedState.lock.mode).toBe('unlocked');
     expect(isWriteBlockedByLock(unlockedState, member.did, '/apps/storefront/site.json')).toBe(
       false,
+    );
+  });
+
+  it('prevents 1-of-N lock downgrade (frozen -> steward-only or narrowing lockedApps) and enforces guest/proposals rules (Stage 18e)', async () => {
+    const spaceKey = generateEd25519KeyPair();
+    const stewardA = generateEd25519KeyPair();
+    const stewardB = generateEd25519KeyPair();
+    const guest = generateEd25519KeyPair();
+    const scopedMember = generateEd25519KeyPair();
+    const dropbox = generateX25519KeyPair();
+
+    const ev0 = signControlEvent(
+      {
+        type: 'molecular/control/space.genesis/v1',
+        spaceDid: spaceKey.did,
+        seq: 0,
+        prev: [],
+        timestamp: '2026-12-06T10:00:00.000Z',
+        payload: {
+          stewards: [stewardA.did, stewardB.did],
+          dropboxPubKey: toBase64Url(dropbox.publicKey),
+          quorumThreshold: 2,
+        },
+      },
+      [spaceKey],
+    );
+    const ev0Hash = await hashControlEvent(ev0);
+
+    const ev1 = signControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        spaceDid: spaceKey.did,
+        seq: 1,
+        prev: [ev0Hash],
+        timestamp: '2026-12-06T10:01:00.000Z',
+        payload: { targetDid: guest.did, role: 'guest', kind: 'persona' },
+      },
+      [stewardA, stewardB],
+    );
+    const ev1Hash = await hashControlEvent(ev1);
+
+    const ev2 = signControlEvent(
+      {
+        type: 'molecular/control/member.add/v1',
+        spaceDid: spaceKey.did,
+        seq: 2,
+        prev: [ev1Hash],
+        timestamp: '2026-12-06T10:02:00.000Z',
+        payload: {
+          targetDid: scopedMember.did,
+          role: 'member',
+          kind: 'persona',
+          allowedApps: ['group-feed', 'proposals'],
+        },
+      },
+      [stewardA, stewardB],
+    );
+    const ev2Hash = await hashControlEvent(ev2);
+
+    const baseState = await replayControlLog([ev0, ev1, ev2]);
+    // Guest cannot write anywhere
+    expect(checkSpaceDataWrite(baseState, guest.did, '/apps/group-feed/p1').allowed).toBe(false);
+    // Scoped member can write to allowedApp, blocked from disallowed app, blocked from flat governance proposals
+    expect(checkSpaceDataWrite(baseState, scopedMember.did, '/apps/group-feed/p1').allowed).toBe(true);
+    expect(checkSpaceDataWrite(baseState, scopedMember.did, '/apps/docs/d1').allowed).toBe(false);
+    expect(checkSpaceDataWrite(baseState, scopedMember.did, '/apps/proposals/prop-1').allowed).toBe(false);
+    expect(
+      checkSpaceDataWrite(baseState, scopedMember.did, `/apps/proposals/by/${scopedMember.did}/draft-1`).allowed,
+    ).toBe(true);
+    expect(checkSpaceDataWrite(baseState, stewardA.did, '/apps/proposals/prop-1').allowed).toBe(true);
+
+    // 1-of-2 Steward freezes Space-wide
+    const ev3Freeze = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 3,
+        prev: [ev2Hash],
+        timestamp: '2026-12-06T10:03:00.000Z',
+        payload: { mode: 'frozen' },
+      },
+      [stewardA],
+    );
+    const ev3Hash = await hashControlEvent(ev3Freeze);
+
+    // 1-of-2 compromised Steward B tries to downgrade frozen -> steward-only: MUST FAIL
+    const ev4DowngradeMode = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 4,
+        prev: [ev3Hash],
+        timestamp: '2026-12-06T10:04:00.000Z',
+        payload: { mode: 'steward-only' },
+      },
+      [stewardB],
+    );
+    await expect(replayControlLog([ev0, ev1, ev2, ev3Freeze, ev4DowngradeMode])).rejects.toThrow(
+      /Insufficient valid steward signatures/,
+    );
+
+    // 1-of-2 compromised Steward B tries to narrow Space-wide frozen lock to lockedApps:['chess']: MUST FAIL
+    const ev4NarrowScope = signControlEvent(
+      {
+        type: 'molecular/control/space.lock/v1',
+        spaceDid: spaceKey.did,
+        seq: 4,
+        prev: [ev3Hash],
+        timestamp: '2026-12-06T10:04:00.000Z',
+        payload: { mode: 'frozen', lockedApps: ['chess'] },
+      },
+      [stewardB],
+    );
+    await expect(replayControlLog([ev0, ev1, ev2, ev3Freeze, ev4NarrowScope])).rejects.toThrow(
+      /Insufficient valid steward signatures/,
     );
   });
 });
